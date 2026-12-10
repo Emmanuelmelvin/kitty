@@ -142,8 +142,9 @@ interface Payments {
                                              amountKobo: number; currency: string; reference: string | null;
                                              paymentId: string | null }>
   availableKobo(accountId: string): Promise<number>
-  payout(input: { key: string; accountId: string; amountKobo: number; narration: string })
+  payout(input: { key: string; reference: string; accountId: string; amountKobo: number; narration: string })
     : Promise<{ payoutId: string; status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
+    // throws PaymentRefused only when the provider certainly did nothing; any other throw is retried with the same key
   getPayout(accountId: string, payoutId: string): Promise<{ status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
   transfer(input: { key: string; fromAccountId: string | 'platform'; toAccountId: string | 'platform';
                     amountKobo: number }): Promise<{ transferId: string }>
@@ -152,11 +153,14 @@ interface Payments {
     : { ok: true; event: PaymentEvent } | { ok: false; code: 'bad_signature' | 'bad_json' }
 }
 
-type PaymentEvent = { id: string | null; kind: 'checkout_paid' | 'checkout_expired' | 'other'; type: string;
-                      checkoutId: string | null; reference: string | null }
+type PaymentEvent = { id: string | null; type: string; checkoutId: string | null; payoutId: string | null;
+                      reference: string | null;
+                      kind: 'checkout_paid' | 'checkout_expired' | 'payout_paid' | 'payout_failed' | 'other' }
+
+class PaymentRefused extends Error { code: string }   // exported from `kitty`; `code` is snake_case
 ```
 
-`key` is the idempotency key, always built by the engine from row ids: `kitty_contribution_<id>`, `kitty_payout_<request id>_<attempt>`, `kitty_transfer_<request id>`.
+`key` is the idempotency key, always built by the engine from row ids: `kitty_contribution_<id>`, `kitty_payout_<request id>_<attempt>`, `kitty_transfer_<request id>`. A payout's `reference` is its key, so a retry can find a payout the provider already made.
 
 ## 6. Data model (`kitty` schema)
 
@@ -169,10 +173,10 @@ Every table: `uuid` primary key (`gen_random_uuid()`), `created_at timestamptz n
 | `pools` | `ref text unique not null`, `holder_ref text not null`, `holder_account_id text not null`, `quorum numeric not null`, `silence_hours int not null`, `silence_counts_as text not null`, `min_contribution_kobo bigint not null`, `fee_bps int not null`, `currency text not null`, `status text not null` (`open`; more is **Open**) |
 | `members` | `pool_id`, `member_ref text not null`, `seq` (identity: join order, which breaks ties in a split), `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)`. A deferred foreign key from `pools (id, holder_ref)` keeps the holder a member. |
 | `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id` (unique), `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index). `entries.contribution_id` references it, a `contribution` entry must have one, and there is at most one per contribution (`entries_one_per_contribution`), so retries and repeated webhooks can never credit twice. |
-| `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `fee_kobo bigint >= 0` (the payout fee, set aside when it opens), `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
+| `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `fee_kobo bigint >= 0` (the payout fee, set aside when it opens), `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `paid_at` (set exactly when `paid`), `payout_id` (the current attempt's), `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
 | `request_voters` | `request_id`, `member_ref`: the voters, frozen when the request opens |
 | `votes` | `request_id`, `member_ref`, `yes boolean`, `updated_at`; unique `(request_id, member_ref)`; only for frozen voters |
-| `entries` | `pool_id`, `member_ref not null`, `kind` (`contribution`, `spend`, `payout_fee`, `reversal`), `amount_kobo bigint` (+ in, − out, never 0), `contribution_id`, `request_id`, append-only |
+| `entries` | `pool_id`, `member_ref not null`, `kind` (`contribution`, `spend`, `payout_fee`, `reversal`), `amount_kobo bigint` (+ in, − out, never 0), `contribution_id`, `request_id`, append-only; at most one entry per request, member and kind (`entries_one_per_request_member`), so a request is never written twice |
 | `migrations` | `name text primary key`, `applied_at` |
 
 Indexes on every foreign key and on the columns `settle()` scans (`status`, `closes_at`, `expires_at`).
@@ -204,9 +208,11 @@ Indexes on every foreign key and on the columns `settle()` scans (`status`, `clo
   - at `closes_at`, every voter who hasn't voted counts as `silence_counts_as`, then the two rules above decide.
   - The counts are frozen on the row. Only counts are ever shown, not who voted which way.
 - **Paying a passed request** (state machine, each step saved before the next):
-  1. `holder_bank`: check `availableKobo(holder) >= amount + payoutFeeKobo`; otherwise wait (`no_funds`, logged, retried next run). Then `payout` from the holder's account to their bank, key `kitty_payout_<request id>_<attempt>`. Status `paying`, then `paid` or back to `passed` with `failure_reason` when the payout fails; after 3 failed payouts, `payout_failed` and logged for the app's admin.
-  2. `account` (to another connected account, e.g. a plan organiser's): `transfer` from the holder's account. **Verify against the Bachs docs that a connected account can transfer to another connected account.** If it can't, route it: holder → platform (`destination: "self"` while acting as the holder), then platform → destination, each with its own key. Ask the user before building the routed version.
-- When the request is `paid`, one SQL call writes the ledger: a `spend` entry of `−amount_kobo` and a `payout_fee` entry of `−payoutFeeKobo` (when there was one), **each split across members by stake** at that moment (largest remainder), one entry per member with a non-zero part. The pool pays the payout fee, not the app.
+  1. `holder_bank`: check `availableKobo(holder) >= amount + fee_kobo`; otherwise wait (`no_funds`, logged, retried next run; no attempt or key used). Then claim it (`passed` → `paying`, `attempts + 1`, one locked SQL call) and `payout` from the holder's account to their bank, key and reference `kitty_payout_<request id>_<attempt>`. Then record the answer (one locked SQL call, ignored if the request has moved on): `pending` saves the payout id and stays `paying`; `paid` writes the ledger; `failed` goes back to `passed` with `failure_reason`, or after 3 failed attempts to `payout_failed`, logged as an error for the app's admin. `payout_failed` frees the pool for another request, and nothing has left it.
+     - A payout the provider **refused** (`PaymentRefused`: it did nothing) is a failed attempt, and the next one uses a new key. Anything else that goes wrong (no answer, a 5xx) leaves the request `paying` with no payout id, and the next run replays the **same key**, so a payout made with a lost answer is found, not made twice.
+     - Paying runs straight after the vote (or `requestSpend`) that passes a request, when the pool is read (`getPool`), from `settle()`, and from the `payout.paid` and `payout.failed` webhooks. A failure while paying never undoes the vote: it's logged and the next run carries on. A webhook only advances a request still `paying` (asking the provider, never trusting the payload; `retryLater` when it says paid and the provider doesn't yet); the next attempt after a failure is left to the sweep.
+  2. `account` (to another connected account, e.g. a plan organiser's): **Bachs doesn't allow it** (the docs, December 2026: a transfer between two accounts is refused with `400`; it takes two transfers through the platform). So it must be routed: holder → platform (`destination: "self"` while acting as the holder), then platform → destination, each with its own key. Ask the user before building it.
+- When the request is `paid`, the same SQL call writes the ledger: `spend` entries of `−amount_kobo` split across members by stake (largest remainder, ties to the earliest joined), then `payout_fee` entries of `−fee_kobo` (when there was one) split by each stake **after the spend**, so no stake can go below zero. One entry per member with a non-zero part. The pool pays the payout fee, not the app.
 
 ### Open (ask the user; don't build until decided)
 - **Leaving a pool:** does a leaver get their stake back (a refund of their contributions, or a payout), lose it, or need a vote? Bachs allows one refund per payment, and takes refunds from the *platform* balance, so a refund first needs the money moved back from the holder's account.
@@ -228,9 +234,12 @@ These come from SquadOut's working integration (`src/lib/bachs.server.ts`, `plan
 - **Reading a checkout:** `GET /v1/checkout-sessions/{id}` → `status` (`open`, `completed`, `expired`, `cancelled`), `amount`, `currency`, `reference`, `charge.payment_id` (the `ch_…` a refund names).
 - **Balance:** `GET /v1/balances` as the account (`X-Account-Id`); read the available NGN amount.
 - **Manual payouts:** `POST /v1/balance_settings` as the account, `{ schedule_by_currency: { NGN: { interval: "manual" } } }`. Connected accounts have no Bachs dashboard, so they can't withdraw on their own: **this is what kitty's control rests on.**
-- **Bank destinations:** `GET /v1/payouts/destinations?limit=50` as the account; use the newest usable NGN `bank_account`.
-- **Payout:** `POST /v1/payouts` as the account, `{ destination, amount, reference, narration }`. Bachs adds a **₦50 fee** on top, from the same account.
-- **Transfer:** `POST /v1/transfers` with `{ destination, amount, currency, transfer_group?, description?, metadata? }`. From the platform, `destination` is a connected account id; as a connected account, `destination: "self"` sends it back to the platform.
+- **Balance:** `GET /v1/balances` as the account answers `{ account_id, balances: [{ currency, available_balance, pending_balance, reserve_balance }] }`; payouts and transfers draw on `available_balance` only (checked against the docs, December 2026).
+- **Bank destinations:** `GET /v1/payouts/destinations?currency=NGN&limit=100` as the account answers `{ destinations, total, limit, offset }`, each with `id` (`pd_…`), `type`, `currency`, `is_usable`, `created_at`; use the newest usable NGN `bank_account`.
+- **Payout:** `POST /v1/payouts` as the account, `{ destination, amount, reference, narration }` (no `currency`: it follows the destination; `reference` up to 128 of `A-Za-z0-9._-`, unique per account; `narration` up to 100). Answers the payout: `id` (`pay_…`), `status` (`pending`, `processing`, `completed`, `failed`; success is `completed`), `amount`, `fee`, `total_debited`, `reference`, `failure_reason` (only when failed). Bachs adds a **₦50 flat fee** on NGN bank payouts on top, from the same account (fees page; an account can be on other rates). `INSUFFICIENT_BALANCE` is a `400`. The same key with the same body answers the first response again; with a different body `409 IDEMPOTENCY_CONFLICT`; while the first is still running `409 IDEMPOTENCY_IN_PROGRESS`.
+- **Finding a payout:** `GET /v1/payouts/{id}` as the account; or `GET /v1/payouts?reference=<ref>` answers `{ total, items }`, an exact match, so at most one. kitty looks by reference before every new payout.
+- **Transfer:** `POST /v1/transfers` with `{ destination, amount, currency, … }`. From the platform, `destination` is a connected account id; as a connected account, `destination: "self"` sends it back to the platform. **One connected account can't transfer to another** (`400`).
+- **Payout webhooks:** `payout.paid` and `payout.failed` carry the payout id as `data.withdrawal_id` (not `id`) and its `reference`; `payout.failed` carries no reason, so kitty reads it from the payout.
 - **Refunds:** `POST /v1/refunds` with `{ charge_id, reference, idempotency_key, fee_bearer: "org", reason }`. **One refund per payment**, taken from the platform balance. Before retrying after a 409, timeout or 5xx, check `GET /v1/refunds/by-charge/{charge_id}`.
 - **Connected accounts** (the app makes them, not kitty): `POST /v1/accounts`, individual, `NG`, `configuration.recipient.capabilities` `transfers` and `payouts`. Bachs refuses emails with a `+` alias and the platform's own email.
 - **Webhooks:** HMAC-SHA256 of `"{timestamp}.{raw body}"` with the endpoint secret, in `X-Bachs-Signature-V2: t=…,v1=…` (any `v1` may match, for secret rotation), or the older `X-Bachs-Timestamp` + `X-Bachs-Signature`. Refuse anything signed more than 300 seconds away. Compare with `timingSafeEqual`. Events kitty cares about: `checkout.completed`, `checkout.expired`, `collection.succeeded`, `payout.paid`, `payout.failed`, `account.updated`, `capability.updated`. The endpoint needs event source `all` for Connect events. The app owns the webhook route and passes kitty's references (`kitty_…`) to `handleWebhook`.
@@ -263,8 +272,8 @@ Each milestone ends with typecheck, tests and format passing, and one commit.
 1. **Pools, members and the ledger** (done): `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
 2. **Contributions** (done): `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
 3. **Requests and votes** (done): `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`, the race tests on a real Postgres.
-4. **Payouts:** paying passed requests to `holder_bank`, the ledger split, payout webhooks.
-5. **Transfers to another account:** only after checking the Bachs docs and asking the user (§7).
+4. **Payouts** (done): `0004_payouts.sql`, paying passed requests to `holder_bank`, the ledger split, payout webhooks.
+5. **Transfers to another account:** Bachs needs them routed through the platform (§7, Spending step 2); ask the user before building.
 6. **The Open rules,** each once the user decides.
 7. **SquadOut integration** happens in the SquadOut repo, not here.
 

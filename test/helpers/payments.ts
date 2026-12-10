@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import type { PaymentEvent, Payments } from '../../src/payments.js'
+import { PaymentRefused, type PaymentEvent, type Payments, type PayoutStatus } from '../../src/payments.js'
 
 type CreateInput = Parameters<Payments['createCheckout']>[0]
+type PayoutInput = Parameters<Payments['payout']>[0]
+
+export type FakePayout = {
+  id: string
+  key: string
+  reference: string
+  accountId: string
+  amountKobo: number
+  status: PayoutStatus
+  failureReason?: string
+}
 
 type FakeCheckout = {
   id: string
@@ -35,6 +46,26 @@ export type FakePayments = Payments & {
   webhook(event: Partial<PaymentEvent>, options?: { signed?: boolean }): { rawBody: string; headers: Headers }
   /** The checkout made for a contribution, by its reference. */
   checkoutFor(contributionId: string): FakeCheckout
+  /** Every payout call, in order, retries included. */
+  payoutCalls: PayoutInput[]
+  /** Payouts the provider actually made, one per key. */
+  payouts: Map<string, FakePayout>
+  /** How many times the engine asked an account's balance. */
+  balanceChecks: number
+  /** What `availableKobo` says for an account. Unset accounts hold plenty. */
+  setAvailable(accountId: string, kobo: number): void
+  /** What a new payout starts as. Default `paid`: the provider finished it at once. */
+  payoutsStartAs: PayoutStatus
+  /**
+   * Makes the next payout call go wrong: `refuse` (the provider says no and
+   * does nothing), `fail` (no answer, nothing done) or `afterPaying` (the
+   * provider makes the payout and the answer is lost, as with a timeout).
+   */
+  failNextPayout(how: { refuse: string } | 'fail' | 'afterPaying'): void
+  /** The provider finishes a pending payout. */
+  finishPayout(payoutId: string, status: 'paid' | 'failed', failureReason?: string): void
+  /** The payouts made for a request, oldest first. */
+  payoutsFor(requestId: string): FakePayout[]
 }
 
 /** An in-memory payment provider that behaves like Bachs where kitty cares: idempotent keys, statuses, webhooks. */
@@ -43,8 +74,15 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
   const checkouts = new Map<string, FakeCheckout>()
   const byKey = new Map<string, FakeCheckout>()
   let failNext: { afterCreating: boolean } | null = null
+  let failPayout: { refuse: string } | 'fail' | 'afterPaying' | null = null
+  const available = new Map<string, number>()
+  const payoutsById = new Map<string, FakePayout>()
   let next = 0
   const notYet = (name: string) => () => Promise.reject(new Error(`fakePayments.${name} isn’t built yet`))
+  const answer = (payout: FakePayout) => ({
+    status: payout.status,
+    ...(payout.failureReason ? { failureReason: payout.failureReason } : {}),
+  })
 
   const fake: FakePayments = {
     readyChecks: [],
@@ -133,6 +171,7 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
         kind: 'checkout_paid',
         type: 'checkout.completed',
         checkoutId: null,
+        payoutId: null,
         reference: null,
         ...event,
       }
@@ -148,9 +187,65 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
       return found
     },
 
-    availableKobo: notYet('availableKobo'),
-    payout: notYet('payout'),
-    getPayout: notYet('getPayout'),
+    payoutCalls: [],
+    payouts: new Map(),
+    balanceChecks: 0,
+    payoutsStartAs: 'paid',
+
+    async availableKobo(accountId) {
+      fake.balanceChecks++
+      return available.get(accountId) ?? 1_000_000_000_000
+    },
+
+    async payout(input) {
+      fake.payoutCalls.push(input)
+      const failing = failPayout
+      failPayout = null
+      if (failing && typeof failing === 'object') throw new PaymentRefused(failing.refuse)
+      if (failing === 'fail') throw new Error('fake provider: payout request failed')
+      // Same key, same payout: a retry never pays twice.
+      let payout = fake.payouts.get(input.key)
+      if (!payout) {
+        payout = {
+          id: `pay_${++next}_${randomUUID().slice(0, 8)}`,
+          key: input.key,
+          reference: input.reference,
+          accountId: input.accountId,
+          amountKobo: input.amountKobo,
+          status: fake.payoutsStartAs,
+        }
+        fake.payouts.set(input.key, payout)
+        payoutsById.set(payout.id, payout)
+      }
+      if (failing === 'afterPaying') throw new Error('fake provider: timed out after making the payout')
+      return { payoutId: payout.id, ...answer(payout) }
+    },
+
+    async getPayout(accountId, payoutId) {
+      const payout = payoutsById.get(payoutId)
+      if (!payout || payout.accountId !== accountId) throw new Error(`fake provider: no payout ${payoutId}`)
+      return answer(payout)
+    },
+
+    setAvailable(accountId, kobo) {
+      available.set(accountId, kobo)
+    },
+
+    failNextPayout(how) {
+      failPayout = how
+    },
+
+    finishPayout(payoutId, status, failureReason) {
+      const payout = payoutsById.get(payoutId)
+      if (!payout) throw new Error(`fake provider: no payout ${payoutId}`)
+      payout.status = status
+      if (failureReason) payout.failureReason = failureReason
+    },
+
+    payoutsFor(requestId) {
+      return [...fake.payouts.values()].filter((payout) => payout.key.startsWith(`kitty_payout_${requestId}_`))
+    },
+
     transfer: notYet('transfer'),
   }
   return fake

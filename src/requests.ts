@@ -2,6 +2,7 @@ import type { Db } from './db.js'
 import type { Logger } from './logger.js'
 import { MAX_AMOUNT_KOBO, toKobo } from './money.js'
 import type { Payments } from './payments.js'
+import { payRequest } from './payouts.js'
 import { refusable, type Result } from './results.js'
 
 /** Where a passed request's money goes. Paying to another account comes with milestone 5. */
@@ -30,6 +31,10 @@ export type SpendRequest = {
   /** When silence starts to count. */
   closesAt: string
   settledAt: string | null
+  /** When the money left the holder's account. */
+  paidAt: string | null
+  /** Why the last attempt at paying failed (the provider's words), while it's retried or once it gave up. */
+  failureReason: string | null
   createdAt: string
   /** The viewer's own vote, or null when they haven't voted. */
   viewerVote: boolean | null
@@ -69,9 +74,17 @@ type Row = {
   no: unknown
   closes_at: string
   settled_at: string | null
+  paid_at: string | null
+  failure_reason: string | null
   created_at: string
   viewer_vote: boolean | null
   viewer_can_vote: boolean
+}
+
+function toCount(value: unknown): number {
+  const count = Number(value)
+  if (!Number.isSafeInteger(count) || count < 0) throw new TypeError(`Expected a vote count, got ${String(value)}`)
+  return count
 }
 
 function toRequest(row: Row): SpendRequest {
@@ -86,10 +99,12 @@ function toRequest(row: Row): SpendRequest {
     status: row.status,
     voters: row.voters,
     need: row.need,
-    yes: toKobo(row.yes),
-    no: toKobo(row.no),
+    yes: toCount(row.yes),
+    no: toCount(row.no),
     closesAt: row.closes_at,
     settledAt: row.settled_at,
+    paidAt: row.paid_at,
+    failureReason: row.failure_reason,
     createdAt: row.created_at,
     viewerVote: row.viewer_vote,
     viewerCanVote: row.viewer_can_vote,
@@ -128,7 +143,7 @@ export async function requestSpend(
   if (!row) throw new Error('kitty.request_spend returned nothing')
   ctx.log.info('kitty spend requested', { requestId: row.id, poolId: input.pool, amountKobo: input.amountKobo })
   if (row.status !== 'voting') ctx.log.info(`kitty spend request ${row.status}`, { requestId: row.id })
-  return { ok: true, request: toRequest(row) }
+  return { ok: true, request: await payIfPassed(ctx, row, input.by) }
 }
 
 export async function vote(
@@ -147,7 +162,29 @@ export async function vote(
   const row = voted.value[0]?.request
   if (!row) throw new Error('kitty.vote returned nothing')
   if (row.status !== 'voting') ctx.log.info(`kitty spend request ${row.status}`, { requestId: row.id })
-  return { ok: true, request: toRequest(row) }
+  return { ok: true, request: await payIfPassed(ctx, row, input.member) }
+}
+
+/**
+ * A request that has just passed is paid straight away, so nobody waits for
+ * the cron. Paying going wrong doesn't undo the vote: it's logged, and the
+ * next `settle()` carries on. Returns the request as it stands after.
+ */
+async function payIfPassed(ctx: Ctx, row: Row, viewer: string): Promise<SpendRequest> {
+  if (row.status !== 'passed') return toRequest(row)
+  try {
+    await payRequest(ctx, row.id)
+  } catch (error) {
+    ctx.log.error('kitty couldn’t pay a request that just passed; settle() will try again', {
+      requestId: row.id,
+      error,
+    })
+  }
+  const [found] = await ctx.db.query<{ request: Row | null }>('select kitty.find_request($1, $2) as request', [
+    row.id,
+    viewer,
+  ])
+  return toRequest(found?.request ?? row)
 }
 
 /** Settles a pool's voting request if its time is up. Returns its status after, or null with none voting. */

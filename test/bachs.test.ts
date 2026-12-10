@@ -231,9 +231,153 @@ describe('bachsPayments', () => {
     await expect(payments.getCheckout('cs_x')).rejects.toMatchObject({ status: 0 })
   })
 
-  it('throws for what isn’t built yet', async () => {
-    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false })
-    await expect(payments.availableKobo('acct_1')).rejects.toThrow('isn’t built yet')
+  it('throws for what isn’t built yet, without calling Bachs', async () => {
+    const stub = stubFetch({})
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    await expect(
+      payments.transfer({ key: 'k', fromAccountId: 'acct_1', toAccountId: 'platform', amountKobo: 100 }),
+    ).rejects.toThrow('isn’t built yet')
+    expect(stub.calls).toEqual([])
+  })
+})
+
+describe('payouts on Bachs', () => {
+  const REF = 'kitty_payout_7d0f2a52-3c8e-4d8a-9a43-0b6f7c1e2d3a_1'
+  const noneYet = { body: { total: 0, items: [] } }
+  const banks = {
+    body: {
+      destinations: [
+        { id: 'pd_old', type: 'bank_account', currency: 'NGN', is_usable: true, created_at: '2026-01-01T00:00:00Z' },
+        { id: 'pd_new', type: 'bank_account', currency: 'NGN', is_usable: true, created_at: '2026-06-01T00:00:00Z' },
+        { id: 'pd_off', type: 'bank_account', currency: 'NGN', is_usable: false, created_at: '2026-09-01T00:00:00Z' },
+        { id: 'pd_usd', type: 'bank_account', currency: 'USD', is_usable: true, created_at: '2026-10-01T00:00:00Z' },
+      ],
+    },
+  }
+  const lookup = `GET /v1/payouts?reference=${REF}&limit=1`
+  const destinations = 'GET /v1/payouts/destinations?currency=NGN&limit=100'
+  const payoutInput = {
+    key: REF,
+    reference: REF,
+    accountId: 'acct_holder',
+    amountKobo: 4_500_050,
+    narration: '  Beach   house,\nSaturday ',
+  }
+
+  it('reads the available naira balance as the account', async () => {
+    const stub = stubFetch({
+      'GET /v1/balances': {
+        body: {
+          account_id: 'acct_holder',
+          balances: [
+            { currency: 'USD', available_balance: '9.00', pending_balance: '0.00' },
+            { currency: 'NGN', available_balance: '58700.50', pending_balance: '1000.00' },
+          ],
+        },
+      },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(await payments.availableKobo('acct_holder')).toBe(5_870_050)
+    expect(stub.calls[0]?.headers['x-account-id']).toBe('acct_holder')
+  })
+
+  it('counts an account with no naira balance as holding nothing', async () => {
+    const stub = stubFetch({ 'GET /v1/balances': { body: { balances: [] } } })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(await payments.availableKobo('acct_holder')).toBe(0)
+  })
+
+  it('pays out to the newest usable naira bank account, in naira, with its key, as the account', async () => {
+    const stub = stubFetch({
+      [lookup]: noneYet,
+      [destinations]: banks,
+      'POST /v1/payouts': { body: { id: 'pay_1', status: 'processing', amount: '45000.50', reference: REF } },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(await payments.payout(payoutInput)).toEqual({ payoutId: 'pay_1', status: 'pending' })
+
+    const post = stub.calls.find((call) => call.method === 'POST')
+    expect(post?.body).toEqual({
+      destination: 'pd_new',
+      amount: '45000.50',
+      reference: REF,
+      narration: 'Beach house, Saturday',
+    })
+    expect(post?.headers).toMatchObject({ 'idempotency-key': REF, 'x-account-id': 'acct_holder' })
+    expect(stub.calls.every((call) => call.headers['x-account-id'] === 'acct_holder')).toBe(true)
+  })
+
+  it('hands back a payout already made under the same reference, without paying again', async () => {
+    const stub = stubFetch({
+      [lookup]: {
+        body: { total: 1, items: [{ id: 'pay_1', status: 'completed', amount: '45000.50', reference: REF }] },
+      },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(await payments.payout(payoutInput)).toEqual({ payoutId: 'pay_1', status: 'paid' })
+    expect(stub.calls).toHaveLength(1)
+  })
+
+  it('refuses, sending nothing, when the account has no usable naira bank account', async () => {
+    const stub = stubFetch({ [lookup]: noneYet, [destinations]: { body: { destinations: [] } } })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    await expect(payments.payout(payoutInput)).rejects.toMatchObject({
+      name: 'PaymentRefused',
+      code: 'no_bank_account',
+    })
+    expect(stub.calls.some((call) => call.method === 'POST')).toBe(false)
+  })
+
+  it('turns a refusal into PaymentRefused, and leaves anything unknown as a BachsError', async () => {
+    const refused = stubFetch({
+      [lookup]: noneYet,
+      [destinations]: banks,
+      'POST /v1/payouts': {
+        status: 400,
+        body: { detail: 'Not enough money', error_code: 'INSUFFICIENT_BALANCE', errors: [] },
+      },
+    })
+    await expect(
+      bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: refused.fetch }).payout(payoutInput),
+    ).rejects.toMatchObject({ name: 'PaymentRefused', code: 'insufficient_balance' })
+
+    for (const status of [409, 500]) {
+      const unknown = stubFetch({
+        [lookup]: noneYet,
+        [destinations]: banks,
+        'POST /v1/payouts': { status, body: { detail: 'Try again', error_code: 'IDEMPOTENCY_IN_PROGRESS' } },
+      })
+      const error = await bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: unknown.fetch })
+        .payout(payoutInput)
+        .catch((e: unknown) => e)
+      expect(error, String(status)).toBeInstanceOf(BachsError)
+      expect(error).toMatchObject({ status })
+    }
+  })
+
+  it('reads a payout’s status in kitty’s terms', async () => {
+    const answers: [string, object][] = [
+      ['pending', { status: 'pending' }],
+      ['processing', { status: 'pending' }],
+      ['completed', { status: 'paid' }],
+      ['failed', { status: 'failed', failureReason: 'Account closed' }],
+    ]
+    for (const [status, expected] of answers) {
+      const stub = stubFetch({
+        'GET /v1/payouts/pay_1': {
+          body: {
+            id: 'pay_1',
+            status,
+            amount: '1.00',
+            reference: REF,
+            failure_reason: status === 'failed' ? 'Account closed' : null,
+          },
+        },
+      })
+      const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+      expect(await payments.getPayout('acct_holder', 'pay_1'), status).toEqual(expected)
+      expect(stub.calls[0]?.headers['x-account-id']).toBe('acct_holder')
+    }
   })
 })
 
@@ -280,14 +424,27 @@ describe('webhooks', () => {
         kind: 'checkout_paid',
         type: 'checkout.completed',
         checkoutId: 'cs_1',
+        payoutId: null,
         reference: 'kitty_1',
       },
     })
-    const kinds = ['collection.succeeded', 'checkout.expired', 'payout.paid'].map((type) => {
-      const parsed = parseBachsEvent(JSON.stringify({ type, data: {} }))
-      return parsed.ok ? parsed.event.kind : parsed.code
-    })
-    expect(kinds).toEqual(['checkout_paid', 'checkout_expired', 'other'])
+    const kinds = ['collection.succeeded', 'checkout.expired', 'payout.paid', 'payout.failed', 'payout.created'].map(
+      (type) => {
+        const parsed = parseBachsEvent(JSON.stringify({ type, data: {} }))
+        return parsed.ok ? parsed.event.kind : parsed.code
+      },
+    )
+    expect(kinds).toEqual(['checkout_paid', 'checkout_expired', 'payout_paid', 'payout_failed', 'other'])
+    // Payout events name the payout `withdrawal_id`.
+    expect(
+      parseBachsEvent(
+        JSON.stringify({
+          id: 'evt_2',
+          type: 'payout.paid',
+          data: { withdrawal_id: 'pay_1', reference: 'kitty_payout_x_1' },
+        }),
+      ),
+    ).toMatchObject({ ok: true, event: { kind: 'payout_paid', payoutId: 'pay_1', reference: 'kitty_payout_x_1' } })
     expect(parseBachsEvent('{oops')).toEqual({ ok: false, code: 'bad_json' })
     expect(parseBachsEvent('{"data": {}}')).toEqual({ ok: false, code: 'bad_json' })
   })

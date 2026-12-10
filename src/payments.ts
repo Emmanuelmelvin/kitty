@@ -31,17 +31,22 @@ export interface Payments {
   /** What the account can spend right now. */
   availableKobo(accountId: string): Promise<number>
 
+  /**
+   * Pays from the account to its own bank account. `reference` names the
+   * payout at the provider (kitty passes the key), so a retry can find a
+   * payout already made. Throws `PaymentRefused` only when the provider
+   * certainly did nothing and never will with this key; anything else that
+   * goes wrong throws as usual, and kitty retries later with the same key.
+   */
   payout(input: {
     key: string
+    reference: string
     accountId: string
     amountKobo: number
     narration: string
-  }): Promise<{ payoutId: string; status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
+  }): Promise<{ payoutId: string; status: PayoutStatus; failureReason?: string }>
 
-  getPayout(
-    accountId: string,
-    payoutId: string,
-  ): Promise<{ status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
+  getPayout(accountId: string, payoutId: string): Promise<{ status: PayoutStatus; failureReason?: string }>
 
   transfer(input: {
     key: string
@@ -68,12 +73,31 @@ export interface Payments {
 export type PaymentEvent = {
   /** The provider's id for the delivery, for logs. */
   id: string | null
-  /** `checkout_paid` and `checkout_expired` are kitty's; anything else is `other`, for the app to route. */
-  kind: 'checkout_paid' | 'checkout_expired' | 'other'
+  /** These are kitty's; anything else is `other`, for the app to route. */
+  kind: 'checkout_paid' | 'checkout_expired' | 'payout_paid' | 'payout_failed' | 'other'
   /** The provider's own name for it (`checkout.completed` …). */
   type: string
   checkoutId: string | null
+  payoutId: string | null
   reference: string | null
+}
+
+export type PayoutStatus = 'pending' | 'paid' | 'failed'
+
+/**
+ * The provider refused a call outright: nothing happened, and the same
+ * idempotency key would only be refused again. kitty counts it as a failed
+ * attempt and uses a new key next time. Adapters throw it; `code` is a short
+ * `snake_case` reason (`insufficient_balance`, `no_bank_account` …).
+ */
+export class PaymentRefused extends Error {
+  constructor(
+    readonly code: string,
+    message = `The payment provider refused: ${code}`,
+  ) {
+    super(message)
+    this.name = 'PaymentRefused'
+  }
 }
 
 export type CheckoutStatus = Awaited<ReturnType<Payments['getCheckout']>>['status']

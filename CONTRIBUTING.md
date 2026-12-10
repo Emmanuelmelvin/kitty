@@ -4,7 +4,7 @@ Thanks for wanting to help. kitty moves real people's money, so the bar is corre
 
 ## Where things stand
 
-kitty is **early**: pools, contributions and spend requests with votes are built, and payouts are next. [`AGENTS.md`](AGENTS.md) is the spec, for people and coding agents alike. Read it before you write anything, in particular:
+kitty is **early**: pools, contributions, spend requests with votes and payouts to the holder’s bank are built. [`AGENTS.md`](AGENTS.md) is the spec, for people and coding agents alike. Read it before you write anything, in particular:
 
 - **§4 Hard rules:** breaking one blocks a merge.
 - **§7 The money rules,** including the ones marked **Open**.

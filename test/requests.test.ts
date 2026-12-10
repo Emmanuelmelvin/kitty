@@ -25,6 +25,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   payments = fakePayments()
+  // These tests are about voting: with nothing in the holder's account at the
+  // provider, a passed request stays `passed`. Paying is test/payouts.test.ts.
+  payments.setAvailable('acct_ada', 0)
   kitty = createKitty({ db: test.db, payments })
   pool = await fundedPool()
 })

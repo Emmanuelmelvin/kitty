@@ -8,7 +8,7 @@ The weak spot has always been the same: **the money sits with one person, and so
 
 kitty keeps the first part and removes the second.
 
-> **Status: early.** Pools, members, the ledger, contributions through Bachs, and spend requests with votes are built. Payouts aren’t yet, so a request can pass but no money leaves. [`AGENTS.md`](AGENTS.md) is the full spec, and paying out in the API below is still the plan.
+> **Status: early, sandbox only.** Pools, members, the ledger, contributions through Bachs, spend requests with votes, and payouts to the holder’s bank are built: money can go in, and leaves only when the group votes yes. Paying to someone else’s account, leaving and closing a pool are still to come. [`AGENTS.md`](AGENTS.md) is the full spec.
 
 ---
 
@@ -96,7 +96,7 @@ await kitty.requestSpend({
 })
 
 await kitty.vote({ request, member: 'user_chi', yes: true })
-await kitty.settle()                         // from a cron: settles contributions, closes votes (paying what passed comes next)
+await kitty.settle()                         // from a cron: settles contributions, closes votes, pays what passed
 ```
 
 Every business refusal comes back as a plain code (`{ ok: false, code: 'not_member' }`) for your UI to explain. Only bugs and outages throw.
@@ -107,9 +107,10 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 2. ~~Pools, members and the ledger~~ Done
 3. ~~Contributions through Bachs checkouts and destination charges~~ Done
 4. ~~Spend requests, votes and settling~~ Done
-5. Payouts from the holder's account
-6. Leaving, changing the holder and closing a pool (rules still to be decided)
-7. First user: squad pools in SquadOut
+5. ~~Payouts from the holder's account~~ Done
+6. Paying another member's account (routed through the platform; Bachs doesn't allow account-to-account transfers)
+7. Leaving, changing the holder and closing a pool (rules still to be decided)
+8. First user: squad pools in SquadOut
 
 ## Before real money
 

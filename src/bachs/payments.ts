@@ -1,6 +1,6 @@
 import { nairaString } from '../money.js'
-import type { Payments } from '../payments.js'
-import { bachsConfig, bachsRequest, koboFromNaira, type BachsOptions } from './client.js'
+import { PaymentRefused, type Payments, type PayoutStatus } from '../payments.js'
+import { BachsError, bachsConfig, bachsRequest, koboFromNaira, type BachsOptions } from './client.js'
 import { parseBachsEvent, verifyBachsSignature } from './webhook.js'
 
 export type BachsPaymentsOptions = BachsOptions & {
@@ -8,7 +8,11 @@ export type BachsPaymentsOptions = BachsOptions & {
   webhookSecret?: string
 }
 
-/** Bachs's fee on each payout, ₦50, taken from the paying account on top of the amount. */
+/**
+ * Bachs's default fee on an NGN bank payout, ₦50 flat, taken from the paying
+ * account on top of the amount (docs.bachs.io/for-you/fees). An account can
+ * be on other rates.
+ */
 const PAYOUT_FEE_KOBO = 5_000
 
 /** The capabilities a holder's account needs to take destination charges and pay out. */
@@ -25,7 +29,45 @@ type BachsAccount = {
     entries?: { field: string; status: string; restricts_capabilities?: string[] }[]
   } | null
 }
-type BachsDestination = { id: string; type: string; currency: string; is_usable: boolean }
+type BachsDestination = { id: string; type: string; currency: string; is_usable: boolean; created_at?: string }
+type BachsBalance = { currency: string; available_balance: string }
+type BachsPayout = {
+  id: string
+  status: string
+  amount: string
+  reference: string | null
+  failure_reason?: string | null
+}
+
+/**
+ * Bachs's payout statuses in kitty's three. The object has `pending`,
+ * `processing`, `completed` and `failed`; the list filter also knows
+ * `requested`, `approved` and `rejected`. Anything unknown is still waiting.
+ */
+function payoutStatus(payout: BachsPayout): { status: PayoutStatus; failureReason?: string } {
+  if (payout.status === 'completed') return { status: 'paid' }
+  if (payout.status === 'failed' || payout.status === 'rejected')
+    return { status: 'failed', failureReason: payout.failure_reason || payout.status }
+  return { status: 'pending' }
+}
+
+/** Bachs takes up to 100 characters, and banks show fewer: keep it short and plain. */
+function narration(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 100) || 'kitty payout'
+}
+
+/**
+ * A payout Bachs refused (a 400 or 422 it answered with a reason) did
+ * nothing, and the same key would only be refused again: `PaymentRefused`.
+ * Anything else (no answer, a 5xx, a 409 while the same key is still in
+ * flight, a bad key) leaves the outcome unknown, so it's thrown as it is and
+ * kitty retries with the same key.
+ */
+function refusedOrThrown(error: unknown): unknown {
+  if (error instanceof BachsError && (error.status === 400 || error.status === 422))
+    return new PaymentRefused((error.code ?? 'refused').toLowerCase(), error.message)
+  return error
+}
 type BachsCheckout = {
   checkout_id: string
   status: 'open' | 'completed' | 'expired' | 'cancelled'
@@ -40,7 +82,9 @@ type BachsCheckout = {
  * the holder's connected account, with the app's cut as Bachs's
  * `platform_fee`.
  *
- * Payouts and transfers arrive with milestones 4 and 5; until then they throw.
+ * A passed request is paid out from the holder's account to their own bank
+ * account. Transfers to another account arrive with milestone 5; until then
+ * `transfer` throws.
  */
 export function bachsPayments(options: BachsPaymentsOptions): Payments {
   const config = bachsConfig(options)
@@ -124,9 +168,64 @@ export function bachsPayments(options: BachsPaymentsOptions): Payments {
       return parseBachsEvent(rawBody)
     },
 
-    availableKobo: notYet('availableKobo'),
-    payout: notYet('payout'),
-    getPayout: notYet('getPayout'),
+    /** The account's available NGN balance: what a payout can draw on now (pending money can't). */
+    async availableKobo(accountId) {
+      const answer = await bachsRequest<{ balances?: BachsBalance[] }>(config, '/v1/balances', { accountId })
+      const ngn = (answer.balances ?? []).find((balance) => balance.currency === 'NGN')
+      return ngn ? koboFromNaira(ngn.available_balance) : 0
+    },
+
+    /**
+     * Pays out to the account's newest usable naira bank account. Looks for a
+     * payout with this reference first: if an earlier call made one and its
+     * answer was lost, that's the payout, whatever bank account is newest now.
+     * Bachs adds its fee on top, from the same account.
+     */
+    async payout(input) {
+      const found = await bachsRequest<{ items?: BachsPayout[] }>(
+        config,
+        `/v1/payouts?reference=${encodeURIComponent(input.reference)}&limit=1`,
+        { accountId: input.accountId },
+      )
+      const existing = found.items?.find((payout) => payout.reference === input.reference)
+      if (existing) return { payoutId: existing.id, ...payoutStatus(existing) }
+
+      const { destinations = [] } = await bachsRequest<{ destinations?: BachsDestination[] }>(
+        config,
+        '/v1/payouts/destinations?currency=NGN&limit=100',
+        { accountId: input.accountId },
+      )
+      const bank = destinations
+        .filter((d) => d.is_usable && d.currency === 'NGN' && d.type === 'bank_account')
+        .sort((a, b) => Date.parse(b.created_at ?? '') - Date.parse(a.created_at ?? ''))[0]
+      if (!bank) throw new PaymentRefused('no_bank_account', 'The holder’s account has no usable naira bank account.')
+
+      let created: BachsPayout
+      try {
+        created = await bachsRequest<BachsPayout>(config, '/v1/payouts', {
+          method: 'POST',
+          idempotencyKey: input.key,
+          accountId: input.accountId,
+          body: {
+            destination: bank.id,
+            amount: nairaString(input.amountKobo),
+            reference: input.reference,
+            narration: narration(input.narration),
+          },
+        })
+      } catch (error) {
+        throw refusedOrThrown(error)
+      }
+      return { payoutId: created.id, ...payoutStatus(created) }
+    },
+
+    async getPayout(accountId, payoutId) {
+      const payout = await bachsRequest<BachsPayout>(config, `/v1/payouts/${encodeURIComponent(payoutId)}`, {
+        accountId,
+      })
+      return payoutStatus(payout)
+    },
+
     transfer: notYet('transfer'),
   }
 }
