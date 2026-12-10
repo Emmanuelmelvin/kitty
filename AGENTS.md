@@ -169,7 +169,7 @@ Every table: `uuid` primary key (`gen_random_uuid()`), `created_at timestamptz n
 | `pools` | `ref text unique not null`, `holder_ref text not null`, `holder_account_id text not null`, `quorum numeric not null`, `silence_hours int not null`, `silence_counts_as text not null`, `min_contribution_kobo bigint not null`, `fee_bps int not null`, `currency text not null`, `status text not null` (`open`; more is **Open**) |
 | `members` | `pool_id`, `member_ref text not null`, `seq` (identity: join order, which breaks ties in a split), `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)`. A deferred foreign key from `pools (id, holder_ref)` keeps the holder a member. |
 | `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id` (unique), `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index). `entries.contribution_id` references it, a `contribution` entry must have one, and there is at most one per contribution (`entries_one_per_contribution`), so retries and repeated webhooks can never credit twice. |
-| `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
+| `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `fee_kobo bigint >= 0` (the payout fee, set aside when it opens), `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
 | `request_voters` | `request_id`, `member_ref`: the voters, frozen when the request opens |
 | `votes` | `request_id`, `member_ref`, `yes boolean`, `updated_at`; unique `(request_id, member_ref)`; only for frozen voters |
 | `entries` | `pool_id`, `member_ref not null`, `kind` (`contribution`, `spend`, `payout_fee`, `reversal`), `amount_kobo bigint` (+ in, − out, never 0), `contribution_id`, `request_id`, append-only |
@@ -183,7 +183,7 @@ Indexes on every foreign key and on the columns `settle()` scans (`status`, `clo
 - 2–50 members (`members_bad`), each ref 1–200 characters (`member_ref_bad`), no duplicates (`members_duplicate`), the holder among them (`holder_not_member`). `ref` 1–200 characters (`ref_bad`) and unique (`ref_taken`). The holder’s account id 1–200 characters (`holder_account_bad`). Rules in range (`rules_bad`).
 - `payments.accountReady(holder.accountId)` must be true (`holder_not_ready`). Making that account (Bachs Connect onboarding, the bank account form, manual payouts) is **the app's job**, as SquadOut does in `host-payouts.server.ts`. The app must set the holder's account to manual payouts before creating the pool; say so in the doc comment.
 - Any member can add a member (`addMember`); the new member's stake starts at 0 and they vote on requests opened after they join. Refusals: `not_found`, `not_member`, `member_ref_bad`, `already_member`, `pool_full` (50).
-- `getPool` refuses `not_found` and `not_member`. For now it returns the pool, its rules, the balance and the active members with their stakes, in join order; it starts settling first, and showing requests and contributions, as those milestones land.
+- `getPool` refuses `not_found` and `not_member`. It settles first (the viewer's own waiting contributions, and the pool's voting request if its time is up), then returns the pool, its rules, the balance, the active members with their stakes in join order, the viewer's own contributions (newest first), and the open request followed by the ten most recent others.
 
 ### Contributing
 - Any active member, at least `min_contribution_kobo`, at most ₦10,000,000 per contribution (`amount_bad`).
@@ -195,7 +195,7 @@ Indexes on every foreign key and on the columns `settle()` scans (`status`, `clo
 - **Settling runs from three places:** `getPool` settles the viewer's own waiting contributions (any age: they may have just paid; a provider outage is logged and the pool still reads), `handleWebhook` (finds the contribution by its `kitty_<id>` reference, or by checkout when the event has none; `retryLater` when the provider says paid but the checkout isn't completed yet), and `settle()` for the app's cron, which sweeps waiting contributions whose time ran out or whose checkout is over two minutes old, one failure not stopping the rest. A checkout the provider says `expired` or `cancelled` expires the row; a row that never got a checkout expires once its 35 minutes are up.
 
 ### Spending
-- Any active member opens a request (`requestSpend`). Refused when another request is open (`request_open`), when `amount_kobo` + the payout fee is more than the balance (`insufficient_balance`), or when the purpose is empty or over 120 characters (`purpose_bad`).
+- Any active member opens a request (`requestSpend`). Refused when another request is open (`request_open`; a voting request whose time is up is settled first, so it may free the pool), when `amount_kobo` + the payout fee is more than the balance (`insufficient_balance`), when the purpose is empty or over 120 characters once trimmed (`purpose_bad`), when the amount isn't 1 kobo to ₦10,000,000 (`amount_bad`), or when the destination isn't `holder_bank` (`destination_bad`, until milestone 5). Also `not_found` and `not_member`. The payout fee is saved on the request (`fee_kobo`) so the balance check and the later payout agree.
 - Opening freezes the voters (active members now), `voters` and `need = ceil(quorum × voters)`, sets `closes_at = now + silence_hours`, and records the requester's **yes**.
 - `vote`: frozen voters only (`not_voter`), only while `voting` (`closed`). `yes: null` takes your vote back.
 - **Settling a request** (on every vote, on read and from `settle()`):
@@ -240,7 +240,7 @@ These come from SquadOut's working integration (`src/lib/bachs.server.ts`, `plan
 
 Run against PGlite with the real migrations and a fake `Payments` whose clock and answers the test controls. Every rule in §7 gets a test. `test/helpers/db.ts` gives each test a fresh in-process Postgres (`createTestDb()`).
 
-**PGlite is a single connection**, so it runs calls one after another and can't prove the row locks. The race tests below (the first three) need a real Postgres with several connections: they run when `KITTY_TEST_DATABASE_URL` is set and are skipped otherwise, and CI sets it with a Postgres service container. Add that, and `pg` as a dev dependency, with the first race test (milestone 3).
+**PGlite is a single connection**, so it runs calls one after another and can't prove the row locks. The race tests below (the first three) need a real Postgres with several connections: they run when `KITTY_TEST_DATABASE_URL` is set and are skipped otherwise, and CI sets it with a Postgres service container. The URL must let its user create databases: each run makes a throwaway one and drops it. `pg` is a dev dependency for these only.
 
 These must exist before a milestone counts as done:
 
@@ -262,7 +262,7 @@ Each milestone ends with typecheck, tests and format passing, and one commit.
 0. **Scaffold** (done): `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
 1. **Pools, members and the ledger** (done): `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
 2. **Contributions** (done): `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
-3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
+3. **Requests and votes** (done): `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`, the race tests on a real Postgres.
 4. **Payouts:** paying passed requests to `holder_bank`, the ledger split, payout webhooks.
 5. **Transfers to another account:** only after checking the Bachs docs and asking the user (§7).
 6. **The Open rules,** each once the user decides.

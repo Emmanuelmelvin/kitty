@@ -4,7 +4,7 @@ Thanks for wanting to help. kitty moves real people's money, so the bar is corre
 
 ## Where things stand
 
-kitty is at the **design stage**: the spec is written and the code isn't. [`AGENTS.md`](AGENTS.md) is that spec, for people and coding agents alike. Read it before you write anything, in particular:
+kitty is **early**: pools, contributions and spend requests with votes are built, and payouts are next. [`AGENTS.md`](AGENTS.md) is the spec, for people and coding agents alike. Read it before you write anything, in particular:
 
 - **§4 Hard rules:** breaking one blocks a merge.
 - **§7 The money rules,** including the ones marked **Open**.
@@ -29,6 +29,15 @@ npm run format         # Prettier: no semicolons, single quotes, 120 columns
 ```
 
 On Windows, if PowerShell blocks `npm.ps1`, use `npm.cmd` instead.
+
+PGlite is one connection, so it can't show two calls racing. The race tests in `test/race.test.ts` need a real Postgres 15+ and are skipped without one. Point them at a server whose user may create databases (each run makes a throwaway one and drops it), for example:
+
+```sh
+docker run -d --rm --name kitty-pg -e POSTGRES_PASSWORD=kitty -p 55432:5432 postgres:17-alpine
+KITTY_TEST_DATABASE_URL=postgres://postgres:kitty@localhost:55432/postgres npm test
+```
+
+CI always runs them.
 
 Tests never call the real Bachs. If you're working on the Bachs adapter, use a **sandbox** key (`sk_sandbox_…`) in your own `.env`, and never commit it.
 

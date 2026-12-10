@@ -14,6 +14,18 @@ import type { Db } from './db.js'
 import { silentLogger, type Logger } from './logger.js'
 import { toKobo } from './money.js'
 import type { PaymentEvent, Payments } from './payments.js'
+import {
+  poolRequests,
+  requestSpend,
+  settleDueRequests,
+  settlePoolRequests,
+  vote,
+  type Destination,
+  type RequestSpendCode,
+  type RequestSweep,
+  type SpendRequest,
+  type VoteCode,
+} from './requests.js'
 import { refusable, type Result } from './results.js'
 
 /** How a pool decides. Fixed when the pool is created. */
@@ -65,10 +77,12 @@ export type PoolView = {
   viewer: PoolMember
   /** The viewer's own contributions, newest first. */
   contributions: Contribution[]
+  /** The open request (if any) first, then the ten most recent others. */
+  requests: SpendRequest[]
 }
 
 /** What one run of `settle()` did. */
-export type SettleReport = { contributions: ContributionSweep }
+export type SettleReport = { contributions: ContributionSweep; requests: RequestSweep }
 
 export type CreatePoolCode =
   | 'ref_bad'
@@ -140,7 +154,31 @@ export interface Kitty {
     checkoutId?: string
   }): Promise<Result<{ contribution: Contribution }, SettleContributionCode>>
 
-  /** For the app's cron, every few minutes: settles waiting contributions whose webhook may be lost. */
+  /**
+   * Asks to spend from the pool. The members right now become its voters, and
+   * asking counts as a yes. Refused while another request is open, or when the
+   * balance can't cover the amount plus the provider's payout fee.
+   */
+  requestSpend(input: {
+    pool: string
+    by: string
+    amountKobo: number
+    purpose: string
+    to: Destination
+  }): Promise<Result<{ request: SpendRequest }, RequestSpendCode>>
+
+  /** Votes on a request, or takes the vote back with `yes: null`. Settles it straight after. */
+  vote(input: {
+    request: string
+    member: string
+    yes: boolean | null
+  }): Promise<Result<{ request: SpendRequest }, VoteCode>>
+
+  /**
+   * For the app's cron, every few minutes: settles waiting contributions whose
+   * webhook may be lost, and voting requests whose time is up. `pool` limits
+   * the contributions to one pool.
+   */
   settle(input?: { pool?: string; limit?: number }): Promise<SettleReport>
 
   /**
@@ -235,18 +273,27 @@ export function createKitty(config: KittyConfig): Kitty {
         // The provider being down shouldn't stop anyone reading their pool.
         log.warn('kitty couldn’t settle before reading a pool', { poolId: input.pool, error })
       }
+      // A request whose time is up is decided before anyone looks at it.
+      await settlePoolRequests(db, input.pool)
       const read = await refusable(['not_found', 'not_member'] as const, () => readView(input.pool, input.viewer))
       if (!read.ok) return read
       const contributions = await memberContributions(db, input.pool, input.viewer)
-      return { ok: true, ...read.value, contributions }
+      const requests = await poolRequests(db, input.pool, input.viewer)
+      return { ok: true, ...read.value, contributions, requests }
     },
+
+    requestSpend: (input) => requestSpend(ctx, input),
+
+    vote: (input) => vote(ctx, input),
 
     startContribution: (input) => startContribution(ctx, input),
 
     settleContribution: (input) => settleContribution(ctx, input),
 
     async settle(input = {}) {
-      return { contributions: await settleDue(ctx, input) }
+      const contributions = await settleDue(ctx, input)
+      const requests = await settleDueRequests(ctx, input.limit)
+      return { contributions, requests }
     },
 
     handleWebhook: (input) => handleWebhook(ctx, input),
@@ -267,7 +314,7 @@ type RawPoolView = {
   members: { member_ref: string; joined_at: string; stake_kobo: unknown }[]
 }
 
-function parseView(raw: RawPoolView, viewerRef: string): Omit<PoolView, 'contributions'> {
+function parseView(raw: RawPoolView, viewerRef: string): Omit<PoolView, 'contributions' | 'requests'> {
   const members = raw.members.map((member): PoolMember => ({
     memberRef: member.member_ref,
     joinedAt: member.joined_at,
