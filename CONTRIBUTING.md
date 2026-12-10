@@ -19,7 +19,7 @@ kitty is at the **design stage**: the spec is written and the code isn't. [`AGEN
 
 ## Setting up
 
-Once the scaffold lands (milestone 0):
+You need Node 22.12 or later.
 
 ```sh
 npm install
