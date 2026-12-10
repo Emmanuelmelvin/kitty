@@ -8,7 +8,7 @@ The weak spot has always been the same: **the money sits with one person, and so
 
 kitty keeps the first part and removes the second.
 
-> **Status: early, sandbox only.** Pools, members, the ledger, contributions through Bachs, spend requests with votes, payouts to the holder’s bank and payments into another account are built: money can go in, and leaves only when the group votes yes. Leaving and closing a pool are still to come. [`AGENTS.md`](AGENTS.md) is the full spec.
+> **Status: early, sandbox only.** Pools, members, the ledger, contributions through Bachs, spend requests with votes, payouts to the holder’s bank, payments into another account and leaving a pool are built: money can go in, and leaves only when the group votes yes (or a member leaves, as the pool’s rules say). Changing the holder and closing a pool are still to come. [`AGENTS.md`](AGENTS.md) is the full spec.
 
 ---
 
@@ -83,7 +83,7 @@ const pool = await kitty.createPool({
   ref: 'squad:8f2c…',                        // your own id for the thing this pool belongs to
   holder: { memberRef: 'user_ada', accountId: 'acct_…' },
   members: ['user_ada', 'user_bayo', 'user_chi', 'user_dayo', 'user_ebi'],
-  rules: { quorum: 0.8, silenceHours: 24, silenceCountsAs: 'yes' },
+  rules: { quorum: 0.8, silenceHours: 24, silenceCountsAs: 'yes', onLeave: 'refund' },
 })
 
 const { checkoutUrl } = await kitty.startContribution({
@@ -99,6 +99,10 @@ await kitty.requestSpend({
 //   to: { kind: 'account', accountId: 'acct_tunde' }
 
 await kitty.vote({ request, member: 'user_chi', yes: true })
+
+// A member leaves: with onLeave 'refund', their card payments are refunded and
+// the rest goes to their own account (or waits until the app gives one).
+await kitty.leave({ pool: pool.id, member: 'user_ebi', accountId: 'acct_ebi' })
 await kitty.settle()                         // from a cron: settles contributions, closes votes, pays what passed
 ```
 
@@ -112,7 +116,7 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 4. ~~Spend requests, votes and settling~~ Done
 5. ~~Payouts from the holder's account~~ Done
 6. ~~Paying another account in the app (routed through the platform; Bachs doesn't allow account-to-account transfers)~~ Done
-7. Leaving, changing the holder and closing a pool (rules still to be decided)
+7. Leaving a pool (refund, keep or vote, chosen per pool) Done; changing the holder and closing a pool (rules still to be decided)
 8. First user: squad pools in SquadOut
 
 ## Before real money
