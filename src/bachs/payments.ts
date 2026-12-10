@@ -15,8 +15,20 @@ export type BachsPaymentsOptions = BachsOptions & {
  */
 const PAYOUT_FEE_KOBO = 5_000
 
-/** The capabilities a holder's account needs to take destination charges and pay out. */
-const NEEDED = ['transfers', 'payouts']
+/**
+ * The capabilities a holder's account needs to take destination charges and
+ * pay out, each with every name Bachs may give it. Bachs’s new Connect API
+ * (from 17 December 2026) renames `transfers` to `platform_transfers`, and for
+ * a while some endpoints still answer the old name, so both count.
+ */
+const NEEDED = [['platform_transfers', 'transfers'], ['payouts']]
+const NEEDED_NAMES = NEEDED.flat()
+
+/** The capability under whichever of its names the account has. */
+function capability(caps: Record<string, Capability>, names: string[]): Capability | undefined {
+  for (const name of names) if (caps[name]) return caps[name]
+  return undefined
+}
 
 type Capability = { status?: string; status_details?: { code?: string }[] | null }
 type BachsAccount = {
@@ -106,8 +118,8 @@ export function bachsPayments(options: BachsPaymentsOptions): Payments {
         bachsRequest<{ destinations?: BachsDestination[] }>(config, '/v1/payouts/destinations?limit=50', { accountId }),
       ])
       const caps = account.capabilities ?? {}
-      const disabled = NEEDED.some((name) =>
-        (caps[name]?.status_details ?? []).some((detail) => detail.code === 'platform_disabled'),
+      const disabled = NEEDED.some((names) =>
+        (capability(caps, names)?.status_details ?? []).some((detail) => detail.code === 'platform_disabled'),
       )
       if (account.is_active === false || disabled) return false
 
@@ -117,12 +129,12 @@ export function bachsPayments(options: BachsPaymentsOptions): Payments {
       const blocking = [...due].some((field) => {
         const entry = entries.find((e) => e.field === field)
         // Without the entry we can't tell what it holds back, so assume payouts.
-        return !entry || (entry.restricts_capabilities ?? []).some((c) => NEEDED.includes(c))
+        return !entry || (entry.restricts_capabilities ?? []).some((c) => NEEDED_NAMES.includes(c))
       })
       const hasBank = (destinations.destinations ?? []).some(
         (d) => d.is_usable && d.currency === 'NGN' && d.type === 'bank_account',
       )
-      return !blocking && hasBank && NEEDED.every((name) => caps[name]?.status === 'active')
+      return !blocking && hasBank && NEEDED.every((names) => capability(caps, names)?.status === 'active')
     },
 
     async createCheckout(input) {

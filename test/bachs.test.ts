@@ -162,8 +162,31 @@ describe('bachsPayments', () => {
       expect(calls.find((call) => call.url.includes('destinations'))?.headers['x-account-id']).toBe('acct_1')
     })
 
+    it('is ready when Bachs names transfers `platform_transfers` (its Connect API from 17 December 2026)', async () => {
+      const account = { ...readyAccount, capabilities: { platform_transfers: active, payouts: active } }
+      expect((await ready(account)).ready).toBe(true)
+    })
+
     it.each([
       ['without a bank account', readyAccount, []],
+      ['without transfers under either name', { ...readyAccount, capabilities: { payouts: active } }, [bank]],
+      [
+        'while `platform_transfers` is pending',
+        { ...readyAccount, capabilities: { platform_transfers: { status: 'pending' }, payouts: active } },
+        [bank],
+      ],
+      [
+        'while something due holds back `platform_transfers`',
+        {
+          ...readyAccount,
+          capabilities: { platform_transfers: active, payouts: active },
+          requirements: {
+            currently_due: ['individual.bvn'],
+            entries: [{ field: 'individual.bvn', status: 'due', restricts_capabilities: ['platform_transfers'] }],
+          },
+        },
+        [bank],
+      ],
       ['with only a dollar account', readyAccount, [{ ...bank, currency: 'USD' }]],
       ['with an unusable bank account', readyAccount, [{ ...bank, is_usable: false }]],
       ['when switched off', { ...readyAccount, is_active: false }, [bank]],
