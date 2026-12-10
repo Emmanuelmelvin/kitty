@@ -14,6 +14,7 @@ import type { Db } from './db.js'
 import { silentLogger, type Logger } from './logger.js'
 import { toKobo } from './money.js'
 import type { PaymentEvent, Payments } from './payments.js'
+import { settlePayouts, type PayoutSweep } from './payouts.js'
 import {
   poolRequests,
   requestSpend,
@@ -82,7 +83,7 @@ export type PoolView = {
 }
 
 /** What one run of `settle()` did. */
-export type SettleReport = { contributions: ContributionSweep; requests: RequestSweep }
+export type SettleReport = { contributions: ContributionSweep; requests: RequestSweep; payouts: PayoutSweep }
 
 export type CreatePoolCode =
   | 'ref_bad'
@@ -176,8 +177,9 @@ export interface Kitty {
 
   /**
    * For the app's cron, every few minutes: settles waiting contributions whose
-   * webhook may be lost, and voting requests whose time is up. `pool` limits
-   * the contributions to one pool.
+   * webhook may be lost, voting requests whose time is up, and passed
+   * requests waiting to be paid (or being paid). `pool` limits the
+   * contributions to one pool.
    */
   settle(input?: { pool?: string; limit?: number }): Promise<SettleReport>
 
@@ -275,6 +277,11 @@ export function createKitty(config: KittyConfig): Kitty {
       }
       // A request whose time is up is decided before anyone looks at it.
       await settlePoolRequests(db, input.pool)
+      try {
+        await settlePayouts(ctx, { pool: input.pool, limit: 1 })
+      } catch (error) {
+        log.warn('kitty couldn’t settle a payout before reading a pool', { poolId: input.pool, error })
+      }
       const read = await refusable(['not_found', 'not_member'] as const, () => readView(input.pool, input.viewer))
       if (!read.ok) return read
       const contributions = await memberContributions(db, input.pool, input.viewer)
@@ -293,7 +300,9 @@ export function createKitty(config: KittyConfig): Kitty {
     async settle(input = {}) {
       const contributions = await settleDue(ctx, input)
       const requests = await settleDueRequests(ctx, input.limit)
-      return { contributions, requests }
+      // After the votes, so a request that just passed is paid in the same run.
+      const payouts = await settlePayouts(ctx, { limit: input.limit ?? 25 })
+      return { contributions, requests, payouts }
     },
 
     handleWebhook: (input) => handleWebhook(ctx, input),

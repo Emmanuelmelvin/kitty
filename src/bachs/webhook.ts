@@ -43,6 +43,15 @@ export function verifyBachsSignature(rawBody: string, headers: Headers, secret: 
 const PAID = new Set(['checkout.completed', 'collection.succeeded'])
 const EXPIRED = new Set(['checkout.expired'])
 
+/** The event kitty cares about for each Bachs event type it reads. */
+function kindOf(type: string): PaymentEvent['kind'] {
+  if (PAID.has(type)) return 'checkout_paid'
+  if (EXPIRED.has(type)) return 'checkout_expired'
+  if (type === 'payout.paid') return 'payout_paid'
+  if (type === 'payout.failed') return 'payout_failed'
+  return 'other'
+}
+
 /** Reads a verified delivery's body into the engine's terms. */
 export function parseBachsEvent(rawBody: string): { ok: true; event: PaymentEvent } | { ok: false; code: 'bad_json' } {
   let body: { id?: unknown; type?: unknown; data?: unknown }
@@ -57,9 +66,11 @@ export function parseBachsEvent(rawBody: string): { ok: true; event: PaymentEven
     ok: true,
     event: {
       id: typeof body.id === 'string' ? body.id : null,
-      kind: PAID.has(body.type) ? 'checkout_paid' : EXPIRED.has(body.type) ? 'checkout_expired' : 'other',
+      kind: kindOf(body.type),
       type: body.type,
       checkoutId: typeof data.checkout_id === 'string' ? data.checkout_id : null,
+      // Payout events name the payout `withdrawal_id`, not `id`.
+      payoutId: typeof data.withdrawal_id === 'string' ? data.withdrawal_id : null,
       reference: typeof data.reference === 'string' ? data.reference : null,
     },
   }

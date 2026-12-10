@@ -2,6 +2,7 @@ import type { Db } from './db.js'
 import type { Logger } from './logger.js'
 import { MAX_AMOUNT_KOBO, toKobo } from './money.js'
 import type { PaymentEvent, Payments } from './payments.js'
+import { handlePayoutEvent } from './payouts.js'
 import { refusable, type Result } from './results.js'
 
 export type ContributionStatus = 'pending' | 'confirmed' | 'expired'
@@ -258,7 +259,8 @@ export async function memberContributions(db: Db, pool: string, member: string):
 /**
  * Handles a webhook delivery. `handled: false` means it isn't kitty's: the
  * app routes it on. `retryLater` means the provider said "paid" but the
- * checkout doesn't show it yet: answer with an error status so it's sent again.
+ * checkout (or payout) doesn't show it yet: answer with an error status so
+ * it's sent again.
  */
 export async function handleWebhook(
   ctx: Ctx,
@@ -272,6 +274,10 @@ export async function handleWebhook(
   const { event } = parsed
   const ignore = { ok: true as const, handled: false, retryLater: false, event }
   if (event.kind === 'other') return ignore
+  if (event.kind === 'payout_paid' || event.kind === 'payout_failed') {
+    const payout = await handlePayoutEvent(ctx, event)
+    return payout ? { ok: true, ...payout, event } : ignore
+  }
 
   // By its reference, or (some events carry none) by its checkout.
   const byReference = event.reference ? REFERENCE.exec(event.reference)?.[1] : undefined

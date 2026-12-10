@@ -72,6 +72,15 @@ describe.skipIf(!serverUrl)('races, on a real Postgres', () => {
     return asked.request
   }
 
+  /** Everything that has left the pool, in kobo, from the ledger. */
+  async function spent(pool: Pool): Promise<number> {
+    const { rows } = await connections.query<{ out: string }>(
+      "select coalesce(-sum(amount_kobo), 0) as out from kitty.entries where pool_id = $1 and kind in ('spend', 'payout_fee')",
+      [pool.id],
+    )
+    return Number(rows[0]?.out ?? 0)
+  }
+
   async function requestRows(pool: Pool) {
     const read = await kitty.getPool({ pool: pool.id, viewer: 'ada' })
     if (!read.ok) throw new Error(read.code)
@@ -88,7 +97,7 @@ describe.skipIf(!serverUrl)('races, on a real Postgres', () => {
     }
   }, 120_000)
 
-  it('passes a request once when two deciding votes land together', async () => {
+  it('passes a request once, and pays it once, when two deciding votes land together', async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const pool = await fundedPool()
       const request = await opened(pool)
@@ -98,10 +107,13 @@ describe.skipIf(!serverUrl)('races, on a real Postgres', () => {
         kitty.vote({ request: request.id, member: 'ebi', yes: true }),
         kitty.vote({ request: request.id, member: 'ada', yes: true }),
       ])
-      const passed = results.filter((r) => r.ok && r.request.status === 'passed')
-      expect(passed).toHaveLength(1)
+      // The winning vote passes it and pays it straight away.
+      const won = results.filter((r) => r.ok && r.request.status === 'paid')
+      expect(won).toHaveLength(1)
       expect(results.filter((r) => !r.ok)).toEqual([{ ok: false, code: 'closed' }])
-      expect(await requestRows(pool)).toMatchObject([{ status: 'passed', yes: 4, no: 0 }])
+      expect(await requestRows(pool)).toMatchObject([{ status: 'paid', yes: 4, no: 0 }])
+      expect(payments.payoutsFor(request.id)).toHaveLength(1)
+      expect(await spent(pool)).toBe(10_000 + payments.payoutFeeKobo)
     }
   }, 120_000)
 
@@ -118,7 +130,31 @@ describe.skipIf(!serverUrl)('races, on a real Postgres', () => {
       ])
       // The deadline has passed, so the vote is too late whichever comes first.
       expect(voted).toEqual({ ok: false, code: 'closed' })
-      expect(await requestRows(pool)).toMatchObject([{ status: 'passed', yes: 5, no: 0 }])
+      expect(await requestRows(pool)).toMatchObject([{ status: 'paid', yes: 5, no: 0 }])
+      expect(payments.payoutsFor(request.id)).toHaveLength(1)
+    }
+  }, 120_000)
+
+  it('pays once, and writes the ledger once, when every place that pays runs at once', async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const pool = await fundedPool()
+      payments.setAvailable('acct_ada', 0)
+      const request = await opened(pool)
+      for (const member of ['chi', 'dayo', 'ebi']) await kitty.vote({ request: request.id, member, yes: true })
+      // Passed, but not paid: the holder's account was empty.
+      expect(payments.payoutsFor(request.id)).toHaveLength(0)
+
+      payments.setAvailable('acct_ada', 1_000_000)
+      await Promise.all([
+        kitty.settle(),
+        kitty.settle(),
+        kitty.getPool({ pool: pool.id, viewer: 'ada' }),
+        kitty.getPool({ pool: pool.id, viewer: 'chi' }),
+      ])
+      await kitty.settle()
+      expect(await requestRows(pool)).toMatchObject([{ status: 'paid' }])
+      expect(payments.payoutsFor(request.id)).toHaveLength(1)
+      expect(await spent(pool)).toBe(10_000 + payments.payoutFeeKobo)
     }
   }, 120_000)
 })
