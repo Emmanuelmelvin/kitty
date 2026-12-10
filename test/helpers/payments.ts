@@ -4,6 +4,19 @@ import { PaymentRefused, type PaymentEvent, type Payments, type PayoutStatus } f
 type CreateInput = Parameters<Payments['createCheckout']>[0]
 type PayoutInput = Parameters<Payments['payout']>[0]
 type TransferInput = Parameters<Payments['transfer']>[0]
+type RefundInput = Parameters<Payments['refund']>[0]
+
+export type FakeRefund = {
+  id: string
+  key: string
+  paymentId: string
+  amountKobo: number
+  status: PayoutStatus
+  failureReason?: string
+}
+
+/** How a refund call goes: as usual, refused, no answer and nothing done, or done with the answer lost. */
+export type RefundTrouble = 'ok' | { refuse: string } | 'fail' | 'afterRefunding'
 
 export type FakeTransfer = {
   id: string
@@ -93,6 +106,20 @@ export type FakePayments = Payments & {
   transfersFor(requestId: string): FakeTransfer[]
   /** What each side holds after the transfers made: platform and accounts, net. */
   movedKobo(accountId: string | 'platform'): number
+  /** Every refund call, in order, retries included. */
+  refundCalls: RefundInput[]
+  /** Refunds the provider actually made, one per key. */
+  refunds: Map<string, FakeRefund>
+  /** What a new refund starts as. Default `paid`. */
+  refundsStartAs: PayoutStatus
+  /** Payments the provider won't refund (as Bachs with NGN bank transfers). */
+  setRefundable(paymentId: string, refundable: boolean): void
+  /** Says how the next refund calls go, one entry per call, in order; after them, as usual. */
+  failNextRefunds(...how: RefundTrouble[]): void
+  /** The provider finishes a refund under way. */
+  finishRefund(refundId: string, status: 'paid' | 'failed', failureReason?: string): void
+  /** What's been refunded to a payment's payer, in kobo (paid refunds only). */
+  refundedKobo(paymentId?: string): number
 }
 
 /** An in-memory payment provider that behaves like Bachs where kitty cares: idempotent keys, statuses, webhooks. */
@@ -106,8 +133,11 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
   const payoutsById = new Map<string, FakePayout>()
   const cannotReceive = new Set<string>()
   const transferTrouble: TransferTrouble[] = []
+  const refundTrouble: RefundTrouble[] = []
+  const notRefundable = new Set<string>()
+  const refundsById = new Map<string, FakeRefund>()
   let next = 0
-  const answer = (payout: FakePayout) => ({
+  const answer = (payout: { status: PayoutStatus; failureReason?: string }) => ({
     status: payout.status,
     ...(payout.failureReason ? { failureReason: payout.failureReason } : {}),
   })
@@ -306,6 +336,65 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
       }
       if (failing === 'afterSending') throw new Error('fake provider: timed out after making the transfer')
       return { transferId: transfer.id }
+    },
+
+    refundCalls: [],
+    refunds: new Map(),
+    refundsStartAs: 'paid',
+
+    async refund(input) {
+      fake.refundCalls.push(input)
+      const failing = refundTrouble.shift()
+      if (failing && typeof failing === 'object') throw new PaymentRefused(failing.refuse)
+      if (failing === 'fail') throw new Error('fake provider: refund request failed')
+      // Same key, same refund.
+      let refund = fake.refunds.get(input.key)
+      if (!refund) {
+        if (notRefundable.has(input.paymentId))
+          throw new PaymentRefused('bad_request', 'Refunds are not supported for this charge')
+        if ([...fake.refunds.values()].some((r) => r.paymentId === input.paymentId && r.status !== 'failed'))
+          throw new Error('fake provider: a refund already exists for this charge')
+        refund = {
+          id: `rfnd_${++next}_${randomUUID().slice(0, 8)}`,
+          key: input.key,
+          paymentId: input.paymentId,
+          amountKobo: input.amountKobo,
+          status: fake.refundsStartAs,
+        }
+        fake.refunds.set(input.key, refund)
+        refundsById.set(refund.id, refund)
+      }
+      if (failing === 'afterRefunding') throw new Error('fake provider: timed out after making the refund')
+      return { refundId: refund.id, ...answer(refund) }
+    },
+
+    async getRefund(refundId) {
+      const refund = refundsById.get(refundId)
+      if (!refund) throw new Error(`fake provider: no refund ${refundId}`)
+      return answer(refund)
+    },
+
+    setRefundable(paymentId, refundable) {
+      if (refundable) notRefundable.delete(paymentId)
+      else notRefundable.add(paymentId)
+    },
+
+    failNextRefunds(...how) {
+      refundTrouble.push(...how)
+    },
+
+    finishRefund(refundId, status, failureReason) {
+      const refund = refundsById.get(refundId)
+      if (!refund) throw new Error(`fake provider: no refund ${refundId}`)
+      refund.status = status
+      if (failureReason) refund.failureReason = failureReason
+    },
+
+    refundedKobo(paymentId) {
+      let kobo = 0
+      for (const refund of fake.refunds.values())
+        if (refund.status === 'paid' && (!paymentId || refund.paymentId === paymentId)) kobo += refund.amountKobo
+      return kobo
     },
 
     setCanReceive(accountId, can) {

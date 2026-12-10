@@ -49,6 +49,8 @@ function kindOf(type: string): PaymentEvent['kind'] {
   if (EXPIRED.has(type)) return 'checkout_expired'
   if (type === 'payout.paid') return 'payout_paid'
   if (type === 'payout.failed') return 'payout_failed'
+  if (type === 'refund.paid') return 'refund_paid'
+  if (type === 'refund.failed') return 'refund_failed'
   return 'other'
 }
 

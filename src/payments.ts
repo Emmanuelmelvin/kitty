@@ -67,6 +67,24 @@ export interface Payments {
     description: string
   }): Promise<{ transferId: string }>
 
+  /**
+   * Refunds part or all of one payment, from the platform's balance (kitty
+   * moves the money there from the holder's account first). A provider takes
+   * one refund per payment. `reference` names it at the provider (kitty
+   * passes the key). Throws `PaymentRefused` only when the provider certainly
+   * did nothing (a payment it can't refund, say); anything else throws as
+   * usual, and kitty asks again with the same key.
+   */
+  refund(input: {
+    key: string
+    reference: string
+    paymentId: string
+    amountKobo: number
+    reason: string
+  }): Promise<{ refundId: string; status: PayoutStatus; failureReason?: string }>
+
+  getRefund(refundId: string): Promise<{ status: PayoutStatus; failureReason?: string }>
+
   /** What the provider charges per payout, taken from the same account (₦50 on Bachs today). */
   payoutFeeKobo: number
 
@@ -93,7 +111,8 @@ export type PaymentEvent = {
   /** The provider's id for the delivery, for logs. */
   id: string | null
   /** These are kitty's; anything else is `other`, for the app to route. */
-  kind: 'checkout_paid' | 'checkout_expired' | 'payout_paid' | 'payout_failed' | 'other'
+  kind:
+    'checkout_paid' | 'checkout_expired' | 'payout_paid' | 'payout_failed' | 'refund_paid' | 'refund_failed' | 'other'
   /** The provider's own name for it (`checkout.completed` …). */
   type: string
   checkoutId: string | null
@@ -101,6 +120,7 @@ export type PaymentEvent = {
   reference: string | null
 }
 
+/** Where a payout or a refund stands: `paid` once the money has reached the person. */
 export type PayoutStatus = 'pending' | 'paid' | 'failed'
 
 /**

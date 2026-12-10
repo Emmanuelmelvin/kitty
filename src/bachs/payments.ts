@@ -50,6 +50,13 @@ type BachsAccount = {
 }
 type BachsDestination = { id: string; type: string; currency: string; is_usable: boolean; created_at?: string }
 type BachsTransfer = { id: string; status?: string; metadata?: Record<string, unknown> | null }
+type BachsRefund = {
+  refund_id?: string
+  id?: string
+  status: string
+  failure_reason?: string | null
+  reason?: string | null
+}
 type BachsBalance = { currency: string; available_balance: string }
 type BachsPayout = {
   id: string
@@ -68,6 +75,16 @@ function payoutStatus(payout: BachsPayout): { status: PayoutStatus; failureReaso
   if (payout.status === 'completed') return { status: 'paid' }
   if (payout.status === 'failed' || payout.status === 'rejected')
     return { status: 'failed', failureReason: payout.failure_reason || payout.status }
+  return { status: 'pending' }
+}
+
+/**
+ * Bachs's refund statuses in kitty's three. The API says `success`, its
+ * webhooks `paid` (the docs disagree, December 2026), so both count.
+ */
+function refundStatus(refund: BachsRefund): { status: PayoutStatus; failureReason?: string } {
+  if (refund.status === 'success' || refund.status === 'paid') return { status: 'paid' }
+  if (refund.status === 'failed') return { status: 'failed', failureReason: refund.failure_reason || 'failed' }
   return { status: 'pending' }
 }
 
@@ -242,6 +259,41 @@ export function bachsPayments(options: BachsPaymentsOptions): Payments {
         accountId,
       })
       return payoutStatus(payout)
+    },
+
+    /**
+     * Refunds part of a payment, as the platform: a destination charge's
+     * refund comes out of the platform's balance (Bachs's Connect docs), so
+     * kitty has moved the money there first. Any fee Bachs passes on is the
+     * customer's, so the platform never pays out more than it was sent.
+     * Bachs remembers `idempotency_key` for 24 hours, long enough for kitty's
+     * next run to replay a call whose answer was lost.
+     */
+    async refund(input) {
+      let created: BachsRefund
+      try {
+        created = await bachsRequest<BachsRefund>(config, '/v1/refunds', {
+          method: 'POST',
+          idempotencyKey: input.key,
+          body: {
+            charge_id: input.paymentId,
+            reference: input.reference,
+            amount: nairaString(input.amountKobo),
+            idempotency_key: input.key,
+            fee_bearer: 'customer',
+            reason: input.reason.slice(0, 500),
+          },
+        })
+      } catch (error) {
+        throw refusedOrThrown(error)
+      }
+      const refundId = created.refund_id ?? created.id
+      if (!refundId) throw new Error('kitty/bachs: Bachs answered a refund without its id.')
+      return { refundId, ...refundStatus(created) }
+    },
+
+    async getRefund(refundId) {
+      return refundStatus(await bachsRequest<BachsRefund>(config, `/v1/refunds/${encodeURIComponent(refundId)}`))
     },
 
     /** Active, with transfers from the platform switched on (under either of the capability's names). */

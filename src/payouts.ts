@@ -2,7 +2,8 @@ import type { Db } from './db.js'
 import type { Logger } from './logger.js'
 import { toKobo } from './money.js'
 import { PaymentRefused, type PaymentEvent, type Payments, type PayoutStatus } from './payments.js'
-import type { Destination, RequestStatus } from './requests.js'
+import { advanceLeave, type LeaveState } from './leaving.js'
+import type { Destination, RequestKind, RequestStatus } from './requests.js'
 
 /** What one sweep of `settle()` did with passed requests waiting to be paid. */
 export type PayoutSweep = {
@@ -17,12 +18,14 @@ export type PayoutSweep = {
   failed: number
   /** Out of attempts: `payout_failed`, for the app's admin (for a transfer, once the money is back with the holder). */
   gaveUp: number
+  /** Leavers paid back as far as refunds go, waiting for their own account for the rest. */
+  waitingForAccount: number
   /** Couldn't ask the provider (an outage, say); tried again next run with the same key. */
   errors: number
 }
 
 /** Where one go at paying a request left it. */
-type Outcome = 'paid' | 'pending' | 'no_funds' | 'failed' | 'gave_up' | 'idle'
+type Outcome = 'paid' | 'pending' | 'no_funds' | 'failed' | 'gave_up' | 'waiting' | 'idle'
 
 /** The idempotency key, and the provider's reference, for one attempt at paying a request. */
 export const payoutKey = (requestId: string, attempt: number) => `kitty_payout_${requestId}_${attempt}`
@@ -43,6 +46,7 @@ type Ctx = { db: Db; payments: Payments; log: Logger }
 type State = {
   id: string
   pool_id: string
+  kind: RequestKind
   status: RequestStatus
   amount_kobo: unknown
   fee_kobo: unknown
@@ -70,6 +74,7 @@ function outcomeOf(status: RequestStatus): Outcome {
   if (status === 'paid') return 'paid'
   if (status === 'paying') return 'pending'
   if (status === 'payout_failed') return 'gave_up'
+  if (status === 'waiting_account') return 'waiting'
   return 'idle'
 }
 
@@ -84,6 +89,15 @@ async function advance(ctx: Ctx, state: State): Promise<Outcome> {
   const amountKobo = toKobo(state.amount_kobo)
   const feeKobo = toKobo(state.fee_kobo)
   const ids = { requestId: state.id, poolId: state.pool_id }
+
+  if (state.kind === 'leave') {
+    // Each part checks the holder's funds for itself: the whole stake needn't be there at once.
+    if (state.status === 'passed') state = await one(ctx.db, 'select kitty.claim_payout($1) as state', [state.id])
+    if (state.status !== 'paying') return outcomeOf(state.status)
+    const [found] = await ctx.db.query<{ state: LeaveState }>('select kitty.find_payout($1, null) as state', [state.id])
+    if (!found?.state) throw new Error(`kitty: leave request ${state.id} vanished`)
+    return advanceLeave(ctx, found.state)
+  }
 
   if (state.status === 'passed') {
     const availableKobo = await ctx.payments.availableKobo(state.holder_account_id)
@@ -266,7 +280,16 @@ export async function payRequest(ctx: Ctx, requestId: string): Promise<RequestSt
  * or every pool's (the cron). One failing doesn't stop the rest.
  */
 export async function settlePayouts(ctx: Ctx, options: { pool?: string; limit?: number } = {}): Promise<PayoutSweep> {
-  const sweep: PayoutSweep = { checked: 0, paid: 0, pending: 0, noFunds: 0, failed: 0, gaveUp: 0, errors: 0 }
+  const sweep: PayoutSweep = {
+    checked: 0,
+    paid: 0,
+    pending: 0,
+    noFunds: 0,
+    failed: 0,
+    gaveUp: 0,
+    waitingForAccount: 0,
+    errors: 0,
+  }
   const rows = await ctx.db.query<{ state: State }>('select kitty.due_payouts($1, $2) as state', [
     options.pool ?? null,
     options.limit ?? 25,
@@ -280,6 +303,7 @@ export async function settlePayouts(ctx: Ctx, options: { pool?: string; limit?: 
       else if (outcome === 'no_funds') sweep.noFunds++
       else if (outcome === 'failed') sweep.failed++
       else if (outcome === 'gave_up') sweep.gaveUp++
+      else if (outcome === 'waiting') sweep.waitingForAccount++
     } catch (error) {
       sweep.errors++
       ctx.log.error('kitty couldn’t settle a payout', { requestId: state.id, poolId: state.pool_id, error })

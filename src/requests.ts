@@ -12,18 +12,29 @@ import { refusable, type Result } from './results.js'
  */
 export type Destination = { kind: 'holder_bank' } | { kind: 'account'; accountId: string }
 
-export type RequestStatus = 'voting' | 'passed' | 'failed' | 'paying' | 'paid' | 'payout_failed'
+/**
+ * `waiting_account` is only for a leave: paying a leaver back waits for their
+ * own account, for what couldn't be refunded.
+ */
+export type RequestStatus = 'voting' | 'passed' | 'failed' | 'paying' | 'paid' | 'payout_failed' | 'waiting_account'
+
+/**
+ * A spend, or paying back a member who left (`leave`: `requestedBy` is the
+ * leaver, the amount their stake, the destination `{ kind: 'leaver' }`).
+ */
+export type RequestKind = 'spend' | 'leave'
 
 /** A spending request as one member sees it: counts, never who voted which way. */
 export type SpendRequest = {
   id: string
   poolId: string
+  kind: RequestKind
   requestedBy: string
   amountKobo: number
   /** The provider's payout (or transfer) fee, set aside with the amount. */
   feeKobo: number
   purpose: string
-  destination: Destination
+  destination: Destination | { kind: 'leaver' }
   status: RequestStatus
   /** How many could vote: the active members when it opened. */
   voters: number
@@ -67,11 +78,12 @@ type Ctx = { db: Db; payments: Payments; log: Logger }
 type Row = {
   id: string
   pool_id: string
+  kind: RequestKind
   requested_by: string
   amount_kobo: unknown
   fee_kobo: unknown
   purpose: string
-  destination: Destination
+  destination: Destination | { kind: 'leaver' }
   status: RequestStatus
   voters: number
   need: number
@@ -96,6 +108,7 @@ function toRequest(row: Row): SpendRequest {
   return {
     id: row.id,
     poolId: row.pool_id,
+    kind: row.kind,
     requestedBy: row.requested_by,
     amountKobo: toKobo(row.amount_kobo),
     feeKobo: toKobo(row.fee_kobo),
@@ -200,11 +213,13 @@ async function payIfPassed(ctx: Ctx, row: Row, viewer: string): Promise<SpendReq
       error,
     })
   }
-  const [found] = await ctx.db.query<{ request: Row | null }>('select kitty.find_request($1, $2) as request', [
-    row.id,
-    viewer,
-  ])
-  return toRequest(found?.request ?? row)
+  return (await findRequest(ctx.db, row.id, viewer)) ?? toRequest(row)
+}
+
+/** One request as `viewer` sees it, or null. */
+export async function findRequest(db: Db, id: string, viewer: string): Promise<SpendRequest | null> {
+  const [found] = await db.query<{ request: Row | null }>('select kitty.find_request($1, $2) as request', [id, viewer])
+  return found?.request ? toRequest(found.request) : null
 }
 
 /** Settles a pool's voting request if its time is up. Returns its status after, or null with none voting. */
@@ -234,7 +249,7 @@ export async function settleDueRequests(ctx: Ctx, limit = 25): Promise<RequestSw
   return sweep
 }
 
-/** A pool's open request first, then its ten most recent others, as `viewer` sees them. */
+/** A pool's requests still under way first, then its ten most recent others, as `viewer` sees them. */
 export async function poolRequests(db: Db, pool: string, viewer: string): Promise<SpendRequest[]> {
   const [result] = await db.query<{ rows: Row[] }>('select kitty.pool_requests($1, $2) as rows', [pool, viewer])
   return (result?.rows ?? []).map(toRequest)

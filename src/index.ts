@@ -19,7 +19,16 @@ export type {
   StartContributionCode,
   WebhookCode,
 } from './contributions.js'
-export type { Destination, RequestSpendCode, RequestStatus, RequestSweep, SpendRequest, VoteCode } from './requests.js'
+export type {
+  Destination,
+  RequestKind,
+  RequestSpendCode,
+  RequestStatus,
+  RequestSweep,
+  SpendRequest,
+  VoteCode,
+} from './requests.js'
+export type { GetLeaveCode, Leave, LeaveCode, OnLeave, SetLeaverAccountCode } from './leaving.js'
 export { listMigrations, migrate } from './db.js'
 export type { Db, Migration } from './db.js'
 export { MAX_AMOUNT_KOBO, nairaString, splitKobo, toKobo } from './money.js'

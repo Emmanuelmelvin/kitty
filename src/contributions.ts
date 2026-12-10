@@ -2,6 +2,7 @@ import type { Db } from './db.js'
 import type { Logger } from './logger.js'
 import { MAX_AMOUNT_KOBO, toKobo } from './money.js'
 import type { PaymentEvent, Payments } from './payments.js'
+import { handleRefundEvent } from './leaving.js'
 import { handlePayoutEvent } from './payouts.js'
 import { refusable, type Result } from './results.js'
 
@@ -277,6 +278,10 @@ export async function handleWebhook(
   if (event.kind === 'payout_paid' || event.kind === 'payout_failed') {
     const payout = await handlePayoutEvent(ctx, event)
     return payout ? { ok: true, ...payout, event } : ignore
+  }
+  if (event.kind === 'refund_paid' || event.kind === 'refund_failed') {
+    const refund = await handleRefundEvent(ctx, event)
+    return refund ? { ok: true, ...refund, event } : ignore
   }
 
   // By its reference, or (some events carry none) by its checkout.

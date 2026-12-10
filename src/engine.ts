@@ -12,6 +12,16 @@ import {
 } from './contributions.js'
 import type { Db } from './db.js'
 import { silentLogger, type Logger } from './logger.js'
+import {
+  getLeave,
+  leave,
+  setLeaverAccount,
+  type GetLeaveCode,
+  type Leave,
+  type LeaveCode,
+  type OnLeave,
+  type SetLeaverAccountCode,
+} from './leaving.js'
 import { toKobo } from './money.js'
 import type { PaymentEvent, Payments } from './payments.js'
 import { settlePayouts, type PayoutSweep } from './payouts.js'
@@ -39,6 +49,12 @@ export type Rules = {
   silenceCountsAs: 'yes' | 'no'
   /** The smallest contribution, ₦1 to ₦10,000,000, in kobo. */
   minContributionKobo: number
+  /**
+   * What a member who leaves gets: `refund` their stake back (card payments
+   * refunded, the rest paid into their own account), `keep` nothing (their
+   * stake is shared out among the rest), or `vote` (the rest decide).
+   */
+  onLeave: OnLeave
 }
 
 export const DEFAULT_RULES: Readonly<Rules> = Object.freeze({
@@ -46,6 +62,7 @@ export const DEFAULT_RULES: Readonly<Rules> = Object.freeze({
   silenceHours: 24,
   silenceCountsAs: 'yes',
   minContributionKobo: 10_000,
+  onLeave: 'refund',
 })
 
 export type Pool = {
@@ -72,7 +89,10 @@ export type PoolMember = {
 /** What one member may see of a pool. */
 export type PoolView = {
   pool: Pool
+  /** What the members still in hold: what a spend can draw on. */
   balanceKobo: number
+  /** Leavers' stakes not yet paid back: still in the holder's account, but not the members'. */
+  setAsideKobo: number
   /** Active members, in join order. */
   members: PoolMember[]
   viewer: PoolMember
@@ -96,7 +116,8 @@ export type CreatePoolCode =
   | 'holder_not_ready'
   | 'rules_bad'
 
-export type AddMemberCode = 'not_found' | 'not_member' | 'member_ref_bad' | 'already_member' | 'pool_full'
+export type AddMemberCode =
+  'not_found' | 'not_member' | 'member_ref_bad' | 'already_member' | 'still_leaving' | 'pool_full'
 
 export type GetPoolCode = 'not_found' | 'not_member'
 
@@ -121,7 +142,11 @@ export interface Kitty {
     rules?: Partial<Rules>
   }): Promise<Result<{ pool: Pool }, CreatePoolCode>>
 
-  /** Adds someone to a pool. Any active member can; the newcomer's stake starts at 0. */
+  /**
+   * Adds someone to a pool. Any active member can; the newcomer's stake starts
+   * at 0. Someone who left can be added back once they're paid back
+   * (`still_leaving` until then), and starts again at 0, last in join order.
+   */
   addMember(input: { pool: string; by: string; memberRef: string }): Promise<Result<object, AddMemberCode>>
 
   /**
@@ -167,6 +192,31 @@ export interface Kitty {
     purpose: string
     to: Destination
   }): Promise<Result<{ request: SpendRequest }, RequestSpendCode>>
+
+  /**
+   * The member leaves the pool, and what the pool's `onLeave` rule says
+   * happens to their stake starts. Returns the request paying them back (or
+   * being voted on), or null when nothing is owed or their stake was shared
+   * out. The holder can't leave; nobody can while a spend is open or their own
+   * contribution is waiting. `accountId`, their own connected account, is
+   * where anything that can't be refunded goes; it can be given later with
+   * `setLeaverAccount`.
+   */
+  leave(input: {
+    pool: string
+    member: string
+    accountId?: string
+  }): Promise<Result<{ request: SpendRequest | null }, LeaveCode>>
+
+  /** Gives a leaver's own connected account, for the part of their stake that can't be refunded. */
+  setLeaverAccount(input: {
+    pool: string
+    member: string
+    accountId: string
+  }): Promise<Result<{ request: SpendRequest }, SetLeaverAccountCode>>
+
+  /** A leaver's own view of being paid back: their latest leave, and what's still owed. */
+  getLeave(input: { pool: string; member: string }): Promise<Result<Leave, GetLeaveCode>>
 
   /** Votes on a request, or takes the vote back with `yes: null`. Settles it straight after. */
   vote(input: {
@@ -235,7 +285,7 @@ export function createKitty(config: KittyConfig): Kitty {
           'rules_bad',
         ] as const,
         () =>
-          db.query<{ id: string }>('select kitty.create_pool($1, $2, $3, $4, $5, $6, $7, $8, $9) as id', [
+          db.query<{ id: string }>('select kitty.create_pool($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as id', [
             input.ref,
             input.holder.memberRef,
             input.holder.accountId,
@@ -245,6 +295,7 @@ export function createKitty(config: KittyConfig): Kitty {
             rules.silenceCountsAs,
             rules.minContributionKobo,
             feeBps,
+            rules.onLeave,
           ]),
       )
       if (!created.ok) return created
@@ -259,7 +310,7 @@ export function createKitty(config: KittyConfig): Kitty {
     async addMember(input) {
       if (!UUID.test(input.pool)) return { ok: false, code: 'not_found' }
       const added = await refusable(
-        ['not_found', 'not_member', 'member_ref_bad', 'already_member', 'pool_full'] as const,
+        ['not_found', 'not_member', 'member_ref_bad', 'already_member', 'still_leaving', 'pool_full'] as const,
         () => db.query('select kitty.add_member($1, $2, $3)', [input.pool, input.by, input.memberRef]),
       )
       if (!added.ok) return added
@@ -293,6 +344,12 @@ export function createKitty(config: KittyConfig): Kitty {
 
     vote: (input) => vote(ctx, input),
 
+    leave: (input) => leave(ctx, input),
+
+    setLeaverAccount: (input) => setLeaverAccount(ctx, input),
+
+    getLeave: (input) => getLeave(ctx, input),
+
     startContribution: (input) => startContribution(ctx, input),
 
     settleContribution: (input) => settleContribution(ctx, input),
@@ -318,8 +375,15 @@ type RawPoolView = {
   status: 'open'
   fee_bps: number
   created_at: string
-  rules: { quorum: unknown; silence_hours: number; silence_counts_as: 'yes' | 'no'; min_contribution_kobo: unknown }
+  rules: {
+    quorum: unknown
+    silence_hours: number
+    silence_counts_as: 'yes' | 'no'
+    min_contribution_kobo: unknown
+    on_leave: OnLeave
+  }
   balance_kobo: unknown
+  set_aside_kobo: unknown
   members: { member_ref: string; joined_at: string; stake_kobo: unknown }[]
 }
 
@@ -346,9 +410,11 @@ function parseView(raw: RawPoolView, viewerRef: string): Omit<PoolView, 'contrib
         silenceHours: raw.rules.silence_hours,
         silenceCountsAs: raw.rules.silence_counts_as,
         minContributionKobo: toKobo(raw.rules.min_contribution_kobo),
+        onLeave: raw.rules.on_leave,
       },
     },
     balanceKobo: toKobo(raw.balance_kobo),
+    setAsideKobo: toKobo(raw.set_aside_kobo),
     members,
     viewer,
   }
