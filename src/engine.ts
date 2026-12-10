@@ -1,7 +1,19 @@
+import {
+  handleWebhook,
+  memberContributions,
+  settleContribution,
+  settleDue,
+  startContribution,
+  type Contribution,
+  type ContributionSweep,
+  type SettleContributionCode,
+  type StartContributionCode,
+  type WebhookCode,
+} from './contributions.js'
 import type { Db } from './db.js'
 import { silentLogger, type Logger } from './logger.js'
 import { toKobo } from './money.js'
-import type { Payments } from './payments.js'
+import type { PaymentEvent, Payments } from './payments.js'
 import { refusable, type Result } from './results.js'
 
 /** How a pool decides. Fixed when the pool is created. */
@@ -51,7 +63,12 @@ export type PoolView = {
   /** Active members, in join order. */
   members: PoolMember[]
   viewer: PoolMember
+  /** The viewer's own contributions, newest first. */
+  contributions: Contribution[]
 }
+
+/** What one run of `settle()` did. */
+export type SettleReport = { contributions: ContributionSweep }
 
 export type CreatePoolCode =
   | 'ref_bad'
@@ -92,8 +109,50 @@ export interface Kitty {
   /** Adds someone to a pool. Any active member can; the newcomer's stake starts at 0. */
   addMember(input: { pool: string; by: string; memberRef: string }): Promise<Result<object, AddMemberCode>>
 
-  /** The pool as `viewer` may see it. Only its members can. */
+  /**
+   * The pool as `viewer` may see it. Only its members can. Settles the
+   * viewer's own waiting contributions first, so someone back from paying
+   * sees their money.
+   */
   getPool(input: { pool: string; viewer: string }): Promise<Result<PoolView, GetPoolCode>>
+
+  /**
+   * Starts a contribution and gives back the checkout to send the member to.
+   * A member with a checkout still open gets that one back (`resumed`; its
+   * amount may differ from the one asked for). `returnUrl` gets
+   * `contribution=<id>` added, so the page they come back to can call
+   * `settleContribution`.
+   */
+  startContribution(input: {
+    pool: string
+    member: string
+    amountKobo: number
+    returnUrl?: string
+    email?: string
+  }): Promise<Result<{ contribution: Contribution; checkoutUrl: string; resumed: boolean }, StartContributionCode>>
+
+  /**
+   * Asks the provider whether a contribution was paid, and records it. Safe
+   * to call any number of times, by anyone: only the provider's answer counts.
+   */
+  settleContribution(input: {
+    contributionId?: string
+    checkoutId?: string
+  }): Promise<Result<{ contribution: Contribution }, SettleContributionCode>>
+
+  /** For the app's cron, every few minutes: settles waiting contributions whose webhook may be lost. */
+  settle(input?: { pool?: string; limit?: number }): Promise<SettleReport>
+
+  /**
+   * Checks and handles a payment webhook. Pass the raw body, before any
+   * parsing. Answer `bad_signature` and `bad_json` with 400, `retryLater`
+   * with 503, and anything else with 200. `handled: false` means it isn't
+   * kitty's, for the app's own routing.
+   */
+  handleWebhook(input: {
+    rawBody: string
+    headers: Headers
+  }): Promise<Result<{ handled: boolean; retryLater: boolean; event?: PaymentEvent }, WebhookCode>>
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -105,6 +164,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export function createKitty(config: KittyConfig): Kitty {
   const { db, payments } = config
   const log = config.logger ?? silentLogger
+  const ctx = { db, payments, log }
   const feeBps = config.feeBps ?? 0
   if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > 1000)
     throw new RangeError(`feeBps must be a whole number from 0 to 1000, got ${feeBps}`)
@@ -169,10 +229,27 @@ export function createKitty(config: KittyConfig): Kitty {
 
     async getPool(input) {
       if (!UUID.test(input.pool)) return { ok: false, code: 'not_found' }
+      try {
+        await settleDue(ctx, { pool: input.pool, member: input.viewer, limit: 3 })
+      } catch (error) {
+        // The provider being down shouldn't stop anyone reading their pool.
+        log.warn('kitty couldn’t settle before reading a pool', { poolId: input.pool, error })
+      }
       const read = await refusable(['not_found', 'not_member'] as const, () => readView(input.pool, input.viewer))
       if (!read.ok) return read
-      return { ok: true, ...read.value }
+      const contributions = await memberContributions(db, input.pool, input.viewer)
+      return { ok: true, ...read.value, contributions }
     },
+
+    startContribution: (input) => startContribution(ctx, input),
+
+    settleContribution: (input) => settleContribution(ctx, input),
+
+    async settle(input = {}) {
+      return { contributions: await settleDue(ctx, input) }
+    },
+
+    handleWebhook: (input) => handleWebhook(ctx, input),
   }
 }
 
@@ -190,7 +267,7 @@ type RawPoolView = {
   members: { member_ref: string; joined_at: string; stake_kobo: unknown }[]
 }
 
-function parseView(raw: RawPoolView, viewerRef: string): PoolView {
+function parseView(raw: RawPoolView, viewerRef: string): Omit<PoolView, 'contributions'> {
   const members = raw.members.map((member): PoolMember => ({
     memberRef: member.member_ref,
     joinedAt: member.joined_at,

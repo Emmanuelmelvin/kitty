@@ -108,15 +108,16 @@ interface Kitty {
   createPool(input: { ref: string; holder: { memberRef: string; accountId: string };
                       members: string[]; rules?: Partial<Rules> }): Promise<Result<{ pool: Pool }>>
   addMember(input: { pool: string; by: string; memberRef: string }): Promise<Result>
-  getPool(input: { pool: string; viewer: string }): Promise<Result<PoolView>>   // settles first
-  startContribution(input: { pool: string; member: string; amountKobo: number; returnUrl?: string;
-                             email?: string }): Promise<Result<{ contributionId: string; checkoutUrl: string }>>
-  settleContribution(input: { checkoutId: string } | { contributionId: string }): Promise<Result<{ status: ContributionStatus }>>
+  getPool(input: { pool: string; viewer: string }): Promise<Result<PoolView>>   // settles the viewer's own first
+  startContribution(input: { pool: string; member: string; amountKobo: number; returnUrl?: string; email?: string })
+    : Promise<Result<{ contribution: Contribution; checkoutUrl: string; resumed: boolean }>>
+  settleContribution(input: { contributionId?: string; checkoutId?: string }): Promise<Result<{ contribution: Contribution }>>
   requestSpend(input: { pool: string; by: string; amountKobo: number; purpose: string;
                         to: Destination }): Promise<Result<{ request: Request }>>
   vote(input: { request: string; member: string; yes: boolean | null }): Promise<Result<{ request: Request }>>  // null takes it back
   settle(input?: { pool?: string; limit?: number }): Promise<SettleReport>       // cron
-  handleWebhook(input: { rawBody: string; headers: Headers }): Promise<Result>  // verifies, then settles what it names
+  handleWebhook(input: { rawBody: string; headers: Headers })
+    : Promise<Result<{ handled: boolean; retryLater: boolean; event?: PaymentEvent }>>  // verifies, then settles what it names
 }
 
 type Rules = { quorum: number; silenceHours: number; silenceCountsAs: 'yes' | 'no'; minContributionKobo: number }
@@ -147,7 +148,12 @@ interface Payments {
   transfer(input: { key: string; fromAccountId: string | 'platform'; toAccountId: string | 'platform';
                     amountKobo: number }): Promise<{ transferId: string }>
   payoutFeeKobo: number                                // ₦50 on Bachs today
+  parseWebhook(rawBody: string, headers: Headers)      // checks the signature first
+    : { ok: true; event: PaymentEvent } | { ok: false; code: 'bad_signature' | 'bad_json' }
 }
+
+type PaymentEvent = { id: string | null; kind: 'checkout_paid' | 'checkout_expired' | 'other'; type: string;
+                      checkoutId: string | null; reference: string | null }
 ```
 
 `key` is the idempotency key, always built by the engine from row ids: `kitty_contribution_<id>`, `kitty_payout_<request id>_<attempt>`, `kitty_transfer_<request id>`.
@@ -162,7 +168,7 @@ Every table: `uuid` primary key (`gen_random_uuid()`), `created_at timestamptz n
 |---|---|
 | `pools` | `ref text unique not null`, `holder_ref text not null`, `holder_account_id text not null`, `quorum numeric not null`, `silence_hours int not null`, `silence_counts_as text not null`, `min_contribution_kobo bigint not null`, `fee_bps int not null`, `currency text not null`, `status text not null` (`open`; more is **Open**) |
 | `members` | `pool_id`, `member_ref text not null`, `seq` (identity: join order, which breaks ties in a split), `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)`. A deferred foreign key from `pools (id, holder_ref)` keeps the holder a member. |
-| `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id`, `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index) |
+| `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id` (unique), `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index). `entries.contribution_id` references it, a `contribution` entry must have one, and there is at most one per contribution (`entries_one_per_contribution`), so retries and repeated webhooks can never credit twice. |
 | `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
 | `request_voters` | `request_id`, `member_ref`: the voters, frozen when the request opens |
 | `votes` | `request_id`, `member_ref`, `yes boolean`, `updated_at`; unique `(request_id, member_ref)`; only for frozen voters |
@@ -181,9 +187,12 @@ Indexes on every foreign key and on the columns `settle()` scans (`status`, `clo
 
 ### Contributing
 - Any active member, at least `min_contribution_kobo`, at most ₦10,000,000 per contribution (`amount_bad`).
-- `startContribution` writes a `pending` row (expires in 35 minutes), then creates a checkout: a **destination charge** into the holder's account, with `platform_fee_kobo = floor(amount × fee_bps / 10_000)` going to the app. Reference `kitty_<contribution id>`, idempotency key `kitty_contribution_<id>`, open 30 minutes. A member with a `pending` row gets that row's checkout URL back instead of a new one (Bachs can't cancel a checkout).
-- Confirmed only by `settleContribution`, after `getCheckout` says `completed` with the same amount, currency and reference. One SQL call then marks it `confirmed`, saves `payment_id` and writes one `contribution` entry of `net_kobo` for that member. A completed checkout for an expired row still confirms: the money arrived.
+- `startContribution` writes a `pending` row (expires in 35 minutes), then creates a checkout: a **destination charge** into the holder's account, with `platform_fee_kobo = floor(amount × fee_bps / 10_000)` going to the app. Reference `kitty_<contribution id>`, idempotency key `kitty_contribution_<id>`, open 30 minutes. A member with a `pending` row gets that row's checkout URL back instead of a new one (`resumed: true`; its amount may differ from the one asked for), since Bachs can't cancel a checkout. Before starting, the member's own waiting contributions are settled, so a checkout they've just paid isn't mistaken for an open one.
+- The holder's account is checked (`accountReady`) before each new checkout (`holder_not_ready`; the waiting row is expired so it blocks nothing). A checkout call that fails leaves the row without a checkout; the next start retries with the **same idempotency key**, so the provider hands back the checkout it may already have made. `returnUrl` gets `contribution=<id>` added for the page the member comes back to.
+- `platform_fee` is left out of the Bachs checkout when it's 0: **check with Bachs** whether `"0.00"` is accepted.
+- Confirmed only by `settleContribution`, after `getCheckout` says `completed` with the same amount, currency and reference (anything else is `checkout_mismatch`, logged as an error, and nothing changes). One SQL call then marks it `confirmed`, saves `payment_id` and writes one `contribution` entry of `net_kobo` for that member. A completed checkout for an expired row still confirms: the money arrived.
 - The **stake is the net amount** (what actually landed in the pool). The app shows the fee before payment.
+- **Settling runs from three places:** `getPool` settles the viewer's own waiting contributions (any age: they may have just paid; a provider outage is logged and the pool still reads), `handleWebhook` (finds the contribution by its `kitty_<id>` reference, or by checkout when the event has none; `retryLater` when the provider says paid but the checkout isn't completed yet), and `settle()` for the app's cron, which sweeps waiting contributions whose time ran out or whose checkout is over two minutes old, one failure not stopping the rest. A checkout the provider says `expired` or `cancelled` expires the row; a row that never got a checkout expires once its 35 minutes are up.
 
 ### Spending
 - Any active member opens a request (`requestSpend`). Refused when another request is open (`request_open`), when `amount_kobo` + the payout fee is more than the balance (`insufficient_balance`), or when the purpose is empty or over 120 characters (`purpose_bad`).
@@ -252,7 +261,7 @@ Each milestone ends with typecheck, tests and format passing, and one commit.
 
 0. **Scaffold** (done): `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
 1. **Pools, members and the ledger** (done): `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
-2. **Contributions:** `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
+2. **Contributions** (done): `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
 3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
 4. **Payouts:** paying passed requests to `holder_bank`, the ledger split, payout webhooks.
 5. **Transfers to another account:** only after checking the Bachs docs and asking the user (§7).

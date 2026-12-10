@@ -1,2 +1,5 @@
-// Filled in from milestone 2.
-export {}
+export { bachsPayments } from './payments.js'
+export type { BachsPaymentsOptions } from './payments.js'
+export { BachsError, koboFromNaira } from './client.js'
+export type { BachsOptions } from './client.js'
+export { parseBachsEvent, verifyBachsSignature } from './webhook.js'

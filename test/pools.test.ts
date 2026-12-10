@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { createKitty, DEFAULT_RULES, type CreatePoolCode, type Kitty } from '../src/engine.js'
 import { createMigratedDb, type TestDb } from './helpers/db.js'
+import { contribute } from './helpers/flows.js'
 import { fakePayments } from './helpers/payments.js'
 
 const SQUAD = ['ada', 'bayo', 'chi', 'dayo', 'ebi']
@@ -43,13 +44,9 @@ async function newPool(overrides: Partial<CreatePoolInput> = {}) {
   return created.pool
 }
 
-/** Writes ledger rows straight in: contributions arrive in milestone 2. */
-async function credit(pool: string, member: string, amountKobo: number) {
-  await test.db.query(
-    "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, $2, 'contribution', $3)",
-    [pool, member, amountKobo],
-  )
-}
+/** A member pays into a pool, all the way to confirmed. */
+const credit = (pool: string, member: string, amountKobo: number) =>
+  contribute(kitty, payments, pool, member, amountKobo)
 
 describe('createPool', () => {
   it('creates a pool with the default rules', async () => {

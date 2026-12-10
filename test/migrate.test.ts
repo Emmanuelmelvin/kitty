@@ -101,7 +101,13 @@ describe('the migrated schema', () => {
     const tables = await test.db.query<{ name: string; rls: boolean }>(
       "select relname as name, relrowsecurity as rls from pg_class where relnamespace = 'kitty'::regnamespace and relkind = 'r'",
     )
-    expect(tables.map((table) => table.name).sort()).toEqual(['entries', 'members', 'migrations', 'pools'])
+    expect(tables.map((table) => table.name).sort()).toEqual([
+      'contributions',
+      'entries',
+      'members',
+      'migrations',
+      'pools',
+    ])
     for (const table of tables) expect(table, table.name).toMatchObject({ rls: true })
   })
 
@@ -110,7 +116,7 @@ describe('the migrated schema', () => {
       "select kitty.create_pool('ledger-test', 'ada', 'acct_1', array['ada', 'bayo'], 0.8, 24, 'yes', 10000, 0) as id",
     )
     await test.db.query(
-      "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, 'ada', 'contribution', 500)",
+      "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, 'ada', 'reversal', 500)",
       [pool!.id],
     )
     for (const sql of [
@@ -131,7 +137,7 @@ describe('the migrated schema', () => {
     )
     await expect(
       test.db.query(
-        "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, 'stranger', 'contribution', 500)",
+        "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, 'stranger', 'reversal', 500)",
         [pool!.id],
       ),
     ).rejects.toThrow('foreign key')

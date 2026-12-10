@@ -1,0 +1,308 @@
+import { createHmac } from 'node:crypto'
+import { describe, expect, it } from 'vitest'
+import { bachsConfig } from '../src/bachs/client.js'
+import { BachsError, bachsPayments, koboFromNaira, parseBachsEvent, verifyBachsSignature } from '../src/bachs/index.js'
+
+const SANDBOX_KEY = 'sk_sandbox_test'
+
+type Call = { url: string; method: string; headers: Record<string, string>; body: unknown }
+
+/** A stand-in for fetch: answers by path, and records every call. */
+function stubFetch(answers: Record<string, { status?: number; body: unknown } | (() => never)>) {
+  const calls: Call[] = []
+  const fetch = async (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = String(input)
+    const headers = Object.fromEntries(new Headers(init.headers).entries())
+    calls.push({
+      url,
+      method: init.method ?? 'GET',
+      headers,
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
+    })
+    const path = new URL(url).pathname + new URL(url).search
+    const answer = answers[`${init.method ?? 'GET'} ${path}`]
+    if (!answer) throw new Error(`stubFetch: nothing for ${init.method ?? 'GET'} ${path}`)
+    if (typeof answer === 'function') answer()
+    const { status = 200, body } = answer as { status?: number; body: unknown }
+    return new Response(JSON.stringify(body), { status })
+  }
+  return { fetch: fetch as typeof globalThis.fetch, calls }
+}
+
+describe('bachsConfig', () => {
+  it('sends sandbox keys to the sandbox and live keys to the live API', () => {
+    expect(bachsConfig({ apiKey: SANDBOX_KEY, refuseSandbox: false })).toMatchObject({
+      baseUrl: 'https://sandbox-api.bachs.io',
+      sandbox: true,
+    })
+    expect(bachsConfig({ apiKey: ' sk_live_x ' })).toMatchObject({ baseUrl: 'https://api.bachs.io', sandbox: false })
+  })
+
+  it('refuses anything but a secret key, and a sandbox key where sandbox is refused', () => {
+    expect(() => bachsConfig({ apiKey: 'pk_live_x' })).toThrow('isn’t a secret key')
+    expect(() => bachsConfig({ apiKey: SANDBOX_KEY, refuseSandbox: true })).toThrow('production')
+  })
+})
+
+describe('koboFromNaira', () => {
+  it('reads Bachs’s naira strings exactly', () => {
+    expect(koboFromNaira('4500.00')).toBe(450_000)
+    expect(koboFromNaira('4500.5')).toBe(450_050)
+    expect(koboFromNaira('4500')).toBe(450_000)
+    expect(koboFromNaira('0.07')).toBe(7)
+    expect(koboFromNaira(12)).toBe(1_200)
+  })
+
+  it('refuses anything else', () => {
+    for (const bad of ['4500.001', '-1.00', '1,000.00', '', 'abc', null, '1e5']) {
+      expect(() => koboFromNaira(bad), String(bad)).toThrow()
+    }
+  })
+})
+
+describe('bachsPayments', () => {
+  it('opens a destination checkout with the fee, in naira, with its idempotency key', async () => {
+    const stub = stubFetch({
+      'POST /v1/checkout-sessions': { body: { checkout_id: 'cs_1', checkout_url: 'https://pay.bachs.io/cs_1' } },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(
+      await payments.createCheckout({
+        key: 'kitty_contribution_1',
+        reference: 'kitty_1',
+        amountKobo: 1_000_050,
+        destinationAccountId: 'acct_holder',
+        platformFeeKobo: 25_001,
+        returnUrl: 'https://app.example/back?contribution=1',
+        email: 'b@x.io',
+        expiresInMinutes: 30,
+      }),
+    ).toEqual({ checkoutId: 'cs_1', checkoutUrl: 'https://pay.bachs.io/cs_1' })
+
+    const [call] = stub.calls
+    expect(call?.url).toBe('https://sandbox-api.bachs.io/v1/checkout-sessions')
+    expect(call?.headers).toMatchObject({
+      authorization: `Bearer ${SANDBOX_KEY}`,
+      'idempotency-key': 'kitty_contribution_1',
+      'content-type': 'application/json',
+    })
+    expect(call?.body).toEqual({
+      pricing: { currency: 'NGN', amount: '10000.50' },
+      reference: 'kitty_1',
+      metadata: { kind: 'kitty_contribution' },
+      customer: { email: 'b@x.io' },
+      success_url: 'https://app.example/back?contribution=1',
+      cancel_url: 'https://app.example/back?contribution=1',
+      expires_in_minutes: 30,
+      transfer_data: { destination: 'acct_holder' },
+      platform_fee: '250.01',
+    })
+  })
+
+  it('leaves out a zero fee, an email and a return URL it wasn’t given', async () => {
+    const stub = stubFetch({
+      'POST /v1/checkout-sessions': { body: { checkout_id: 'cs_2', checkout_url: 'https://pay.bachs.io/cs_2' } },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    await payments.createCheckout({
+      key: 'k',
+      reference: 'kitty_2',
+      amountKobo: 10_000,
+      destinationAccountId: 'acct_holder',
+      platformFeeKobo: 0,
+      expiresInMinutes: 30,
+    })
+    const body = stub.calls[0]?.body as Record<string, unknown>
+    expect(Object.keys(body).sort()).toEqual(
+      ['expires_in_minutes', 'metadata', 'pricing', 'reference', 'transfer_data'].sort(),
+    )
+  })
+
+  it('reads a checkout into kobo, with its payment id', async () => {
+    const stub = stubFetch({
+      'GET /v1/checkout-sessions/cs_1': {
+        body: {
+          checkout_id: 'cs_1',
+          status: 'completed',
+          amount: '10000.50',
+          currency: 'NGN',
+          reference: 'kitty_1',
+          charge: { payment_id: 'ch_9' },
+        },
+      },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    expect(await payments.getCheckout('cs_1')).toEqual({
+      status: 'completed',
+      amountKobo: 1_000_050,
+      currency: 'NGN',
+      reference: 'kitty_1',
+      paymentId: 'ch_9',
+    })
+  })
+
+  describe('accountReady', () => {
+    const active = { status: 'active' }
+    const readyAccount = { id: 'acct_1', is_active: true, capabilities: { transfers: active, payouts: active } }
+    const bank = { id: 'ba_1', type: 'bank_account', currency: 'NGN', is_usable: true }
+
+    async function ready(account: unknown, destinations: unknown[] = [bank]) {
+      const stub = stubFetch({
+        'GET /v1/accounts/acct_1': { body: account },
+        'GET /v1/payouts/destinations?limit=50': { body: { destinations } },
+      })
+      const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+      return { ready: await payments.accountReady('acct_1'), calls: stub.calls }
+    }
+
+    it('is ready with both capabilities on and a usable naira bank account', async () => {
+      const { ready: isReady, calls } = await ready(readyAccount)
+      expect(isReady).toBe(true)
+      // The bank accounts are read as the connected account.
+      expect(calls.find((call) => call.url.includes('destinations'))?.headers['x-account-id']).toBe('acct_1')
+    })
+
+    it.each([
+      ['without a bank account', readyAccount, []],
+      ['with only a dollar account', readyAccount, [{ ...bank, currency: 'USD' }]],
+      ['with an unusable bank account', readyAccount, [{ ...bank, is_usable: false }]],
+      ['when switched off', { ...readyAccount, is_active: false }, [bank]],
+      [
+        'while payouts are pending',
+        { ...readyAccount, capabilities: { transfers: active, payouts: { status: 'pending' } } },
+        [bank],
+      ],
+      [
+        'when the platform disabled it',
+        {
+          ...readyAccount,
+          capabilities: {
+            transfers: active,
+            payouts: { status: 'active', status_details: [{ code: 'platform_disabled' }] },
+          },
+        },
+        [bank],
+      ],
+      [
+        'while something due holds back payouts',
+        {
+          ...readyAccount,
+          requirements: {
+            currently_due: ['representative.id_number'],
+            entries: [{ field: 'representative.id_number', status: 'due', restricts_capabilities: ['payouts'] }],
+          },
+        },
+        [bank],
+      ],
+      ['while something due is unexplained', { ...readyAccount, requirements: { past_due: ['mystery'] } }, [bank]],
+    ])('isn’t ready %s', async (_, account, destinations) => {
+      expect((await ready(account, destinations)).ready).toBe(false)
+    })
+
+    it('is ready when what’s due holds back nothing kitty needs (a BVN, say)', async () => {
+      const account = {
+        ...readyAccount,
+        requirements: {
+          currently_due: ['representative.bvn'],
+          entries: [{ field: 'representative.bvn', status: 'due', restricts_capabilities: [] }],
+        },
+      }
+      expect((await ready(account)).ready).toBe(true)
+    })
+  })
+
+  it('turns a refusal into a BachsError with Bachs’s reason and code', async () => {
+    const stub = stubFetch({
+      'GET /v1/checkout-sessions/cs_x': { status: 404, body: { detail: 'No such checkout', error_code: 'NOT_FOUND' } },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    const error = await payments.getCheckout('cs_x').catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(BachsError)
+    expect(error).toMatchObject({ message: 'No such checkout', status: 404, code: 'NOT_FOUND' })
+  })
+
+  it('turns no answer at all into a BachsError with status 0', async () => {
+    const stub = stubFetch({
+      'GET /v1/checkout-sessions/cs_x': () => {
+        throw new TypeError('fetch failed')
+      },
+    })
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
+    await expect(payments.getCheckout('cs_x')).rejects.toMatchObject({ status: 0 })
+  })
+
+  it('throws for what isn’t built yet', async () => {
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false })
+    await expect(payments.availableKobo('acct_1')).rejects.toThrow('isn’t built yet')
+  })
+})
+
+describe('webhooks', () => {
+  const secret = 'whsec_test'
+  const body = JSON.stringify({
+    id: 'evt_1',
+    type: 'checkout.completed',
+    data: { checkout_id: 'cs_1', reference: 'kitty_1' },
+  })
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const t = String(now / 1000)
+  const sign = (payload: string, key = secret, at = t) =>
+    createHmac('sha256', key).update(`${at}.${payload}`, 'utf8').digest('hex')
+
+  it('accepts a v2 signature, including during a secret rotation', () => {
+    expect(
+      verifyBachsSignature(body, new Headers({ 'x-bachs-signature-v2': `t=${t},v1=${sign(body)}` }), secret, now),
+    ).toBe(true)
+    const rotating = `t=${t},v1=${sign(body, 'whsec_old')},v1=${sign(body)}`
+    expect(verifyBachsSignature(body, new Headers({ 'x-bachs-signature-v2': rotating }), secret, now)).toBe(true)
+  })
+
+  it('accepts the older timestamp and signature pair', () => {
+    const headers = new Headers({ 'x-bachs-timestamp': t, 'x-bachs-signature': sign(body) })
+    expect(verifyBachsSignature(body, headers, secret, now)).toBe(true)
+  })
+
+  it.each([
+    ['a tampered body', body.replace('kitty_1', 'kitty_2'), `t=${t},v1=${sign(body)}`, now],
+    ['the wrong secret', body, `t=${t},v1=${sign(body, 'whsec_other')}`, now],
+    ['a delivery signed over five minutes ago', body, `t=${t},v1=${sign(body)}`, now + 301_000],
+    ['a missing signature', body, `t=${t}`, now],
+    ['a malformed timestamp', body, `t=abc,v1=${sign(body, secret, 'abc')}`, now],
+  ])('refuses %s', (_, payload, header, at) => {
+    expect(verifyBachsSignature(payload, new Headers({ 'x-bachs-signature-v2': header }), secret, at)).toBe(false)
+  })
+
+  it('reads events into kitty’s terms', () => {
+    expect(parseBachsEvent(body)).toEqual({
+      ok: true,
+      event: {
+        id: 'evt_1',
+        kind: 'checkout_paid',
+        type: 'checkout.completed',
+        checkoutId: 'cs_1',
+        reference: 'kitty_1',
+      },
+    })
+    const kinds = ['collection.succeeded', 'checkout.expired', 'payout.paid'].map((type) => {
+      const parsed = parseBachsEvent(JSON.stringify({ type, data: {} }))
+      return parsed.ok ? parsed.event.kind : parsed.code
+    })
+    expect(kinds).toEqual(['checkout_paid', 'checkout_expired', 'other'])
+    expect(parseBachsEvent('{oops')).toEqual({ ok: false, code: 'bad_json' })
+    expect(parseBachsEvent('{"data": {}}')).toEqual({ ok: false, code: 'bad_json' })
+  })
+
+  it('checks the signature before reading anything, and needs the secret', () => {
+    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, webhookSecret: secret })
+    const signedNow = (payload: string) => {
+      const at = String(Math.floor(Date.now() / 1000))
+      return new Headers({ 'x-bachs-signature-v2': `t=${at},v1=${sign(payload, secret, at)}` })
+    }
+    expect(payments.parseWebhook(body, signedNow(body))).toMatchObject({ ok: true, event: { kind: 'checkout_paid' } })
+    expect(payments.parseWebhook(body, new Headers())).toEqual({ ok: false, code: 'bad_signature' })
+    expect(payments.parseWebhook('{oops', signedNow('{oops'))).toEqual({ ok: false, code: 'bad_json' })
+
+    const noSecret = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false })
+    expect(() => noSecret.parseWebhook(body, new Headers())).toThrow('webhookSecret')
+  })
+})

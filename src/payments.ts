@@ -52,4 +52,28 @@ export interface Payments {
 
   /** What the provider charges per payout, taken from the same account (₦50 on Bachs today). */
   payoutFeeKobo: number
+
+  /**
+   * Checks a webhook delivery really came from the provider (from the raw
+   * body, before any parsing) and says what it's about. The engine still asks
+   * the provider for the object itself: the payload only says where to look.
+   */
+  parseWebhook(
+    rawBody: string,
+    headers: Headers,
+  ): { ok: true; event: PaymentEvent } | { ok: false; code: 'bad_signature' | 'bad_json' }
 }
+
+/** A webhook delivery, in the engine's terms. */
+export type PaymentEvent = {
+  /** The provider's id for the delivery, for logs. */
+  id: string | null
+  /** `checkout_paid` and `checkout_expired` are kitty's; anything else is `other`, for the app to route. */
+  kind: 'checkout_paid' | 'checkout_expired' | 'other'
+  /** The provider's own name for it (`checkout.completed` …). */
+  type: string
+  checkoutId: string | null
+  reference: string | null
+}
+
+export type CheckoutStatus = Awaited<ReturnType<Payments['getCheckout']>>['status']

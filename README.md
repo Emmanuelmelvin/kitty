@@ -8,7 +8,7 @@ The weak spot has always been the same: **the money sits with one person, and so
 
 kitty keeps the first part and removes the second.
 
-> **Status: early.** Pools, members and the ledger are built; nothing that takes or moves money is yet. [`AGENTS.md`](AGENTS.md) is the full spec, and the API below is the plan, not working code.
+> **Status: early.** Pools, members, the ledger and contributions through Bachs are built; spending (requests, votes and payouts) isn’t yet, so money can go in but not out. [`AGENTS.md`](AGENTS.md) is the full spec, and the spending part of the API below is still the plan.
 
 ---
 
@@ -75,7 +75,7 @@ import { bachsPayments } from 'kitty/bachs'
 
 const kitty = createKitty({
   db,                                        // anything with query(sql, params)
-  payments: bachsPayments({ apiKey: process.env.BACHS_API_KEY! }),
+  payments: bachsPayments({ apiKey: process.env.BACHS_API_KEY!, webhookSecret: process.env.BACHS_WEBHOOK_SECRET }),
   feeBps: 0,                                 // your cut of each contribution, in basis points
 })
 
@@ -105,7 +105,7 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 
 1. ~~Scaffold: package, strict TypeScript, Vitest against in-process Postgres (PGlite)~~ Done
 2. ~~Pools, members and the ledger~~ Done
-3. Contributions through Bachs checkouts and destination charges
+3. ~~Contributions through Bachs checkouts and destination charges~~ Done
 4. Spend requests, votes and settling
 5. Payouts from the holder's account
 6. Leaving, changing the holder and closing a pool (rules still to be decided)
