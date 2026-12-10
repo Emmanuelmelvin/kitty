@@ -1,0 +1,259 @@
+# AGENTS.md: kitty
+
+Rules for any agent building this repository. Read all of it before you start. It is the spec: nothing is built yet, and the code must follow what's written here. If something you need isn't covered, or a rule looks wrong, **ask the user before deciding**. Rules marked **Open** are not decided: don't build them until the user decides.
+
+## 1. What kitty is
+
+A TypeScript library plus Postgres migrations for **group money pots** on Bachs (https://docs.bachs.io). A group of members fund a pool, and money leaves it only when the group votes yes.
+
+- **Custody** sits with one member, the **holder**: every contribution is a Bachs destination charge into the holder's connected account. The app never pools members' money in its own Bachs balance.
+- **Control** sits with the group: the holder's connected account is on manual payouts and has no Bachs dashboard, so only the app's server can move the money, and kitty's rules decide when.
+
+kitty is a **library each app installs**, not a hosted service. Each app brings its own Postgres, its own Bachs account and keys, and its own sign-in. kitty never runs a Bachs account of its own and never handles another app's keys. Don't add anything that would turn it into a hosted service (an HTTP server, multi-tenant app ids, shared keys) without asking.
+
+The first user is **SquadOut** (a group planner for friend groups in Nigeria; its repo has the reference Bachs code these rules came from). There, a squad of friends gets a pool, and a plan's cost can be paid from it. kitty itself must know nothing about squads, plans or SquadOut.
+
+## 2. Vocabulary
+
+| Word | Meaning |
+|---|---|
+| **app** | The project that installs kitty (SquadOut first). |
+| **pool** | One pot of money. Belongs to something in the app, named by an opaque `ref` (`squad:<uuid>`). |
+| **member** | Someone in a pool, named by an opaque `member_ref` from the app (its user id). kitty never sees emails, names or tokens. |
+| **holder** | The member whose Bachs connected account holds the pool's money. Exactly one per pool. |
+| **contribution** | A member paying into the pool, through a Bachs checkout. |
+| **request** | A proposal to spend money from the pool. Members vote on it. |
+| **vote** | One member's yes or no on a request. |
+| **entry** | One row in the ledger. Every movement of money is entries; nothing else is. |
+| **balance** | The pool's money: the sum of its entries. Never stored. |
+| **stake** | One member's part of the balance: the sum of their entries. Never stored. |
+| **voters** | The active members when a request opens, frozen on the request. |
+
+## 3. Stack and layout
+
+- **TypeScript**, strict (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`), ESM only, Node 20+. Compile with `tsc` to `dist/`. No framework.
+- **Postgres 15+** for all state and every money rule. Supabase works; so does any Postgres.
+- **Runtime dependencies: none** if possible. `node:crypto` for webhook signatures and `fetch` for Bachs. Adding a dependency needs the user's OK.
+- **Dev:** Vitest, `@electric-sql/pglite` (real Postgres in-process, so tests need no Docker), Prettier (no semicolons, single quotes, 120 columns, same as SquadOut).
+- **Package exports:** `kitty` (the engine, types, money helpers, migrations) and `kitty/bachs` (the Bachs payments adapter and webhook verification).
+
+```
+sql/                     migrations, numbered: 0001_pools.sql, 0002_contributions.sql …
+src/index.ts             public exports for `kitty`
+src/engine.ts            createKitty(): the public functions, one file per area below if it grows
+src/db.ts                the Db interface and migrate()
+src/payments.ts          the Payments interface (what an adapter must do)
+src/money.ts             kobo helpers, splitting, formatting for adapters
+src/results.ts           Result type and refusal codes
+src/bachs/index.ts       public exports for `kitty/bachs`
+src/bachs/client.ts      bachsRequest, BachsError, config from a key
+src/bachs/payments.ts    bachsPayments(): Payments on Bachs
+src/bachs/webhook.ts     verifyBachsSignature, parseBachsEvent
+test/                    *.test.ts; test/helpers has the PGlite harness and a fake Payments
+```
+
+## 4. Hard rules (blocking if broken)
+
+### Money
+- **All amounts are integer kobo** (`bigint` in SQL, `number` in TypeScript; safe far beyond any real pool), named with a `Kobo` suffix in TypeScript (`amountKobo`) and `_kobo` in SQL. No floats anywhere in money code.
+- Convert to Bachs's format **only inside the Bachs adapter**: Bachs takes money as a decimal string in naira (`"4500.00"`), never kobo. One helper does it: `nairaString(kobo)`.
+- Splitting an amount across members uses **largest remainder** in kobo, so the parts always add up to the whole exactly. Ties go to the earliest-joined member. One function in `src/money.ts`, mirrored in SQL; test both against each other.
+- Currency is **NGN only** for now. Store it on every money row anyway (`currency text not null default 'NGN'`, checked).
+
+### The ledger
+- `kitty.entries` is **append-only**. Revoke update and delete, and add a trigger that refuses them. A mistake is fixed with a reversing entry, never an edit.
+- **Balance and stakes are never stored.** Work them out from entries. If it gets slow, add a cache later, with a test that it matches the sum.
+- Every entry has a `member_ref`. A pool-wide movement (a spend, a fee) is written as one entry per member, split by stake (see §7), so a stake is always just the sum of that member's entries.
+
+### Where the rules live
+- **Every state change is one call to one SQL function** in the `kitty` schema, which locks the pool row (`select … for update`) first. Two votes, two spends or a vote and a settle at the same moment then can't both win. TypeScript never does read-then-write against the database for money.
+- The `kitty` schema is **not reachable through any API**: revoke everything from `public`, `anon` and `authenticated`, and enable row level security with no policies on every table (Supabase exposes some schemas automatically; this keeps kitty shut even if someone exposes it). Only the app's server, through the `Db` adapter, gets in.
+- **Never hold a database transaction open across a Bachs call.** The pattern is a state machine: save the intent (one SQL call) → call Bachs with an idempotency key made from the row id (and attempt) → save the result (one SQL call). If the process dies in between, the next run replays the Bachs call with the same key and gets the same answer.
+
+### Trust
+- kitty runs **on the server only**. The app has already signed the person in; every function takes the acting `member_ref` and trusts it. Say so in the doc comment of `createKitty`.
+- **Never trust a webhook payload or a redirect** to say a payment happened. Ask Bachs for the object (`GET` the checkout, payout or refund) and check amount, currency and reference against the row.
+- Settle **from three places**: the webhook, whenever the pool is read (`getPool` settles first), and `settle()` from the app's cron. A lost webhook must never strand money.
+- **Never reuse an idempotency key after Bachs refused the request.** Check the balance first (`availableKobo`) so a request that would fail for lack of funds is never sent; wait for the next run instead.
+
+### Results and errors
+- Business refusals **return** `{ ok: false, code }` with a `snake_case` code from a closed union per function (`not_member`, `request_open`, `quorum_bad`, `insufficient_balance` …). SQL functions raise them as exceptions with the code as the message; `src/db.ts` maps them. Success returns `{ ok: true, … }`.
+- Bugs, outages and Bachs 5xx **throw**.
+- kitty returns codes, not sentences: the app writes the words people see.
+
+### Logging and secrets
+- No `console.*`. `createKitty` takes an optional `logger` (`{ debug, info, warn, error }`, each `(message, meta?)`); default is silent. Put ids and amounts in `meta`.
+- Never log keys, webhook secrets, checkout URLs, emails or anything personal. `member_ref` and ids are fine.
+
+## 5. Public API
+
+```ts
+type Db = { query<T = unknown>(sql: string, params?: unknown[]): Promise<T[]> }  // pg, postgres.js, PGlite all fit
+
+createKitty(config: {
+  db: Db
+  payments: Payments
+  feeBps?: number          // the app's cut of each contribution, 0–1000 basis points, default 0
+  logger?: Logger
+  now?: () => Date         // tests only
+}): Kitty
+
+migrate(db: Db): Promise<void>   // applies sql/ in order, recorded in kitty.migrations; also usable by hand
+
+interface Kitty {
+  createPool(input: { ref: string; holder: { memberRef: string; accountId: string };
+                      members: string[]; rules?: Partial<Rules> }): Promise<Result<{ pool: Pool }>>
+  addMember(input: { pool: string; by: string; memberRef: string }): Promise<Result>
+  getPool(input: { pool: string; viewer: string }): Promise<Result<PoolView>>   // settles first
+  startContribution(input: { pool: string; member: string; amountKobo: number; returnUrl?: string;
+                             email?: string }): Promise<Result<{ contributionId: string; checkoutUrl: string }>>
+  settleContribution(input: { checkoutId: string } | { contributionId: string }): Promise<Result<{ status: ContributionStatus }>>
+  requestSpend(input: { pool: string; by: string; amountKobo: number; purpose: string;
+                        to: Destination }): Promise<Result<{ request: Request }>>
+  vote(input: { request: string; member: string; yes: boolean | null }): Promise<Result<{ request: Request }>>  // null takes it back
+  settle(input?: { pool?: string; limit?: number }): Promise<SettleReport>       // cron
+  handleWebhook(input: { rawBody: string; headers: Headers }): Promise<Result>  // verifies, then settles what it names
+}
+
+type Rules = { quorum: number; silenceHours: number; silenceCountsAs: 'yes' | 'no'; minContributionKobo: number }
+type Destination = { kind: 'holder_bank' } | { kind: 'account'; accountId: string }
+```
+
+Defaults: `quorum` 0.8 (allowed 0.5–1), `silenceHours` 24 (allowed 1–168), `silenceCountsAs` `'yes'`, `minContributionKobo` 10_000 (₦100). Rules are fixed when the pool is created; changing them is **Open**.
+
+`PoolView` is what a member may see: the pool, its rules, the balance, every member's stake, open and recent requests with vote counts (and the viewer's own vote), and the viewer's own contributions. **Counts, not who voted which way.**
+
+### The Payments interface
+
+The engine talks to money only through this. Tests use a fake; `kitty/bachs` is the real one.
+
+```ts
+interface Payments {
+  accountReady(accountId: string): Promise<boolean>   // can receive destination charges and pay out
+  createCheckout(input: { key: string; reference: string; amountKobo: number; destinationAccountId: string;
+                          platformFeeKobo: number; returnUrl?: string; email?: string;
+                          expiresInMinutes: number }): Promise<{ checkoutId: string; checkoutUrl: string }>
+  getCheckout(checkoutId: string): Promise<{ status: 'open' | 'completed' | 'expired' | 'cancelled';
+                                             amountKobo: number; currency: string; reference: string | null;
+                                             paymentId: string | null }>
+  availableKobo(accountId: string): Promise<number>
+  payout(input: { key: string; accountId: string; amountKobo: number; narration: string })
+    : Promise<{ payoutId: string; status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
+  getPayout(accountId: string, payoutId: string): Promise<{ status: 'pending' | 'paid' | 'failed'; failureReason?: string }>
+  transfer(input: { key: string; fromAccountId: string | 'platform'; toAccountId: string | 'platform';
+                    amountKobo: number }): Promise<{ transferId: string }>
+  payoutFeeKobo: number                                // ₦50 on Bachs today
+}
+```
+
+`key` is the idempotency key, always built by the engine from row ids: `kitty_contribution_<id>`, `kitty_payout_<request id>_<attempt>`, `kitty_transfer_<request id>`.
+
+## 6. Data model (`kitty` schema)
+
+Every table: `uuid` primary key (`gen_random_uuid()`), `created_at timestamptz not null default now()`, RLS on with no policies, grants revoked.
+
+| Table | Columns that matter |
+|---|---|
+| `pools` | `ref text unique not null`, `holder_ref text not null`, `holder_account_id text not null`, `quorum numeric not null`, `silence_hours int not null`, `silence_counts_as text not null`, `min_contribution_kobo bigint not null`, `fee_bps int not null`, `currency text not null`, `status text not null` (`open`; more is **Open**) |
+| `members` | `pool_id`, `member_ref text not null`, `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)` |
+| `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id`, `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index) |
+| `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
+| `request_voters` | `request_id`, `member_ref`: the voters, frozen when the request opens |
+| `votes` | `request_id`, `member_ref`, `yes boolean`, `updated_at`; unique `(request_id, member_ref)`; only for frozen voters |
+| `entries` | `pool_id`, `member_ref not null`, `kind` (`contribution`, `spend`, `payout_fee`, `reversal`), `amount_kobo bigint` (+ in, − out, never 0), `contribution_id`, `request_id`, append-only |
+| `migrations` | `name text primary key`, `applied_at` |
+
+Indexes on every foreign key and on the columns `settle()` scans (`status`, `closes_at`, `expires_at`).
+
+## 7. The money rules
+
+### Creating a pool
+- 2–50 members, no duplicates, the holder among them. `ref` unique (`ref_taken`).
+- `payments.accountReady(holder.accountId)` must be true (`holder_not_ready`). Making that account (Bachs Connect onboarding, the bank account form, manual payouts) is **the app's job**, as SquadOut does in `host-payouts.server.ts`. The app must set the holder's account to manual payouts before creating the pool; say so in the doc comment.
+- Any member can add a member (`addMember`); the new member's stake starts at 0 and they vote on requests opened after they join.
+
+### Contributing
+- Any active member, at least `min_contribution_kobo`, at most ₦10,000,000 per contribution (`amount_bad`).
+- `startContribution` writes a `pending` row (expires in 35 minutes), then creates a checkout: a **destination charge** into the holder's account, with `platform_fee_kobo = floor(amount × fee_bps / 10_000)` going to the app. Reference `kitty_<contribution id>`, idempotency key `kitty_contribution_<id>`, open 30 minutes. A member with a `pending` row gets that row's checkout URL back instead of a new one (Bachs can't cancel a checkout).
+- Confirmed only by `settleContribution`, after `getCheckout` says `completed` with the same amount, currency and reference. One SQL call then marks it `confirmed`, saves `payment_id` and writes one `contribution` entry of `net_kobo` for that member. A completed checkout for an expired row still confirms: the money arrived.
+- The **stake is the net amount** (what actually landed in the pool). The app shows the fee before payment.
+
+### Spending
+- Any active member opens a request (`requestSpend`). Refused when another request is open (`request_open`), when `amount_kobo` + the payout fee is more than the balance (`insufficient_balance`), or when the purpose is empty or over 120 characters (`purpose_bad`).
+- Opening freezes the voters (active members now), `voters` and `need = ceil(quorum × voters)`, sets `closes_at = now + silence_hours`, and records the requester's **yes**.
+- `vote`: frozen voters only (`not_voter`), only while `voting` (`closed`). `yes: null` takes your vote back.
+- **Settling a request** (on every vote, on read and from `settle()`):
+  - **passes** as soon as `yes >= need`;
+  - **fails** as soon as `no > voters − need` (the quorum can't be reached);
+  - at `closes_at`, every voter who hasn't voted counts as `silence_counts_as`, then the two rules above decide.
+  - The counts are frozen on the row. Only counts are ever shown, not who voted which way.
+- **Paying a passed request** (state machine, each step saved before the next):
+  1. `holder_bank`: check `availableKobo(holder) >= amount + payoutFeeKobo`; otherwise wait (`no_funds`, logged, retried next run). Then `payout` from the holder's account to their bank, key `kitty_payout_<request id>_<attempt>`. Status `paying`, then `paid` or back to `passed` with `failure_reason` when the payout fails; after 3 failed payouts, `payout_failed` and logged for the app's admin.
+  2. `account` (to another connected account, e.g. a plan organiser's): `transfer` from the holder's account. **Verify against the Bachs docs that a connected account can transfer to another connected account.** If it can't, route it: holder → platform (`destination: "self"` while acting as the holder), then platform → destination, each with its own key. Ask the user before building the routed version.
+- When the request is `paid`, one SQL call writes the ledger: a `spend` entry of `−amount_kobo` and a `payout_fee` entry of `−payoutFeeKobo` (when there was one), **each split across members by stake** at that moment (largest remainder), one entry per member with a non-zero part. The pool pays the payout fee, not the app.
+
+### Open (ask the user; don't build until decided)
+- **Leaving a pool:** does a leaver get their stake back (a refund of their contributions, or a payout), lose it, or need a vote? Bachs allows one refund per payment, and takes refunds from the *platform* balance, so a refund first needs the money moved back from the holder's account.
+- **Changing the holder,** and what happens if the holder disappears: moving the whole balance to a new holder's account needs a transfer between accounts (see Spending, step 2).
+- **Closing a pool:** a vote to close, then everyone's stake paid out or refunded.
+- **Changing rules** after creation.
+- **Fees:** whether `feeBps` should be per pool rather than per app.
+- **Rotating ajo** (each round's pot goes to one member in turn): a different product on the same engine; not in the first version.
+
+## 8. Bachs, as SquadOut found it
+
+These come from SquadOut's working integration (`src/lib/bachs.server.ts`, `plan-payments.server.ts`, `host-payouts.server.ts`, `refunds.server.ts`, `bachs-webhook.server.ts` in that repo). **Check each against https://docs.bachs.io before relying on it**, and update this section when something differs.
+
+- **Base URLs:** `https://sandbox-api.bachs.io` for `sk_sandbox_…` keys, `https://api.bachs.io` for `sk_live_…`. The URL follows the key; refuse a sandbox key when `NODE_ENV=production`.
+- **Headers:** `Authorization: Bearer <key>`, `Idempotency-Key: <key>` on every create, and `X-Account-Id: <connected account>` to act as that account (its balance, payouts, transfers).
+- **Money** is a decimal string in naira with a `currency: "NGN"` beside it.
+- **Errors** come as `{ detail, error_code, errors[] }`. `INSUFFICIENT_BALANCE` means wait and retry next run, never with a reused key after a refusal.
+- **Checkout:** `POST /v1/checkout-sessions` with `pricing: { currency, amount }`, `reference`, `metadata`, optional `customer: { email }`, `success_url`, `cancel_url`, `expires_in_minutes`, and for a destination charge `transfer_data: { destination: <account id> }` plus `platform_fee` (naira string). Answers `{ checkout_id, checkout_url, status, expires_at }`. Bachs's processing fee comes out of the platform fee, so with `feeBps` 0 the app pays it: **tell the user this before building**; the default fee may need to cover it.
+- **Reading a checkout:** `GET /v1/checkout-sessions/{id}` → `status` (`open`, `completed`, `expired`, `cancelled`), `amount`, `currency`, `reference`, `charge.payment_id` (the `ch_…` a refund names).
+- **Balance:** `GET /v1/balances` as the account (`X-Account-Id`); read the available NGN amount.
+- **Manual payouts:** `POST /v1/balance_settings` as the account, `{ schedule_by_currency: { NGN: { interval: "manual" } } }`. Connected accounts have no Bachs dashboard, so they can't withdraw on their own: **this is what kitty's control rests on.**
+- **Bank destinations:** `GET /v1/payouts/destinations?limit=50` as the account; use the newest usable NGN `bank_account`.
+- **Payout:** `POST /v1/payouts` as the account, `{ destination, amount, reference, narration }`. Bachs adds a **₦50 fee** on top, from the same account.
+- **Transfer:** `POST /v1/transfers` with `{ destination, amount, currency, transfer_group?, description?, metadata? }`. From the platform, `destination` is a connected account id; as a connected account, `destination: "self"` sends it back to the platform.
+- **Refunds:** `POST /v1/refunds` with `{ charge_id, reference, idempotency_key, fee_bearer: "org", reason }`. **One refund per payment**, taken from the platform balance. Before retrying after a 409, timeout or 5xx, check `GET /v1/refunds/by-charge/{charge_id}`.
+- **Connected accounts** (the app makes them, not kitty): `POST /v1/accounts`, individual, `NG`, `configuration.recipient.capabilities` `transfers` and `payouts`. Bachs refuses emails with a `+` alias and the platform's own email.
+- **Webhooks:** HMAC-SHA256 of `"{timestamp}.{raw body}"` with the endpoint secret, in `X-Bachs-Signature-V2: t=…,v1=…` (any `v1` may match, for secret rotation), or the older `X-Bachs-Timestamp` + `X-Bachs-Signature`. Refuse anything signed more than 300 seconds away. Compare with `timingSafeEqual`. Events kitty cares about: `checkout.completed`, `checkout.expired`, `collection.succeeded`, `payout.paid`, `payout.failed`, `account.updated`, `capability.updated`. The endpoint needs event source `all` for Connect events. The app owns the webhook route and passes kitty's references (`kitty_…`) to `handleWebhook`.
+- **Sandbox:** Bachs refuses `localhost` and private IPs as redirect URLs (send none locally; the app re-reads on return). Test card `4242 4242 4242 4242`. Only UBA (`033`) with account `0000000000` resolves.
+
+## 9. Tests
+
+Run against PGlite with the real migrations and a fake `Payments` whose clock and answers the test controls. Every rule in §7 gets a test. These must exist before a milestone counts as done:
+
+- Two votes at once that would each pass the request: it passes once, and pays once.
+- Two `requestSpend` calls at once: one wins, the other gets `request_open`.
+- A settle racing a vote at `closes_at`: one result, frozen counts consistent.
+- `settle()` and `settleContribution` run twice in a row change nothing the second time.
+- A Bachs call that "fails" after Bachs did the work (the fake records it, then throws): the retry uses the same key and the row ends up right.
+- Splitting: random amounts and stakes, parts always sum to the whole, TypeScript and SQL agree.
+- Ledger: update and delete on `kitty.entries` are refused.
+- No balance: a payout isn't attempted, and no key is burned.
+
+The Bachs adapter gets its own tests with a stubbed `fetch`: amounts become naira strings, headers are set, errors map to `BachsError`, webhook signatures verify (v2, older pair, rotated secret, too old, tampered body).
+
+## 10. Build order
+
+Each milestone ends with typecheck, tests and format passing, and one commit.
+
+0. **Scaffold:** `package.json` (name `kitty`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
+1. **Pools, members and the ledger:** `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
+2. **Contributions:** `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
+3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
+4. **Payouts:** paying passed requests to `holder_bank`, the ledger split, payout webhooks.
+5. **Transfers to another account:** only after checking the Bachs docs and asking the user (§7).
+6. **The Open rules,** each once the user decides.
+7. **SquadOut integration** happens in the SquadOut repo, not here.
+
+Don't publish to npm. Until the user says otherwise, SquadOut installs kitty from GitHub.
+
+## 11. Commands and housekeeping
+
+- On the user's Windows machine PowerShell blocks `npm.ps1`: use `npm.cmd` (`npm.cmd test`, `npm.cmd run typecheck`, `npm.cmd run build`, `npm.cmd run format`, `npm.cmd run format:check`).
+- Format before committing. Commit messages are short imperative sentences (“Add spend requests and votes”).
+- Never commit `.env` or keys. Keep a `.env.example` with `BACHS_TEST_API_KEY` and `BACHS_TEST_WEBHOOK_SECRET` (empty) once the Bachs adapter exists; tests never call the real Bachs.
+- Docs and code comments: plain English, smart punctuation in prose (’ “ ” …), say why rather than what.
+- Keep the README's roadmap and API sketch in step with what's built, and update this file in the same change as any rule it records.
