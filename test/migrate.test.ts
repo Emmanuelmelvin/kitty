@@ -107,6 +107,9 @@ describe('the migrated schema', () => {
       'members',
       'migrations',
       'pools',
+      'request_voters',
+      'requests',
+      'votes',
     ])
     for (const table of tables) expect(table, table.name).toMatchObject({ rls: true })
   })

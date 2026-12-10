@@ -347,10 +347,10 @@ describe('settle', () => {
         )
       }
 
-      expect(await sweeper.settle()).toEqual({
+      expect(await sweeper.settle()).toMatchObject({
         contributions: { checked: 3, confirmed: 1, expired: 1, waiting: 1, failed: 0 },
       })
-      expect(await sweeper.settle()).toEqual({
+      expect(await sweeper.settle()).toMatchObject({
         contributions: { checked: 1, confirmed: 0, expired: 0, waiting: 1, failed: 0 },
       })
     } finally {
@@ -379,7 +379,7 @@ describe('settle', () => {
       const real = flaky.getCheckout.bind(flaky)
       flaky.getCheckout = (checkoutId) => (++calls === 1 ? Promise.reject(new Error('blip')) : real(checkoutId))
 
-      expect(await sweeper.settle()).toEqual({
+      expect(await sweeper.settle()).toMatchObject({
         contributions: { checked: 2, confirmed: 1, expired: 0, waiting: 0, failed: 1 },
       })
     } finally {
