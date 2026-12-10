@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { bachsConfig } from '../src/bachs/client.js'
 import { BachsError, bachsPayments, koboFromNaira, parseBachsEvent, verifyBachsSignature } from '../src/bachs/index.js'
+import { PaymentRefused } from '../src/payments.js'
 
 const SANDBOX_KEY = 'sk_sandbox_test'
 
@@ -253,15 +254,6 @@ describe('bachsPayments', () => {
     const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
     await expect(payments.getCheckout('cs_x')).rejects.toMatchObject({ status: 0 })
   })
-
-  it('throws for what isn’t built yet, without calling Bachs', async () => {
-    const stub = stubFetch({})
-    const payments = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch })
-    await expect(
-      payments.transfer({ key: 'k', fromAccountId: 'acct_1', toAccountId: 'platform', amountKobo: 100 }),
-    ).rejects.toThrow('isn’t built yet')
-    expect(stub.calls).toEqual([])
-  })
 })
 
 describe('payouts on Bachs', () => {
@@ -484,5 +476,132 @@ describe('webhooks', () => {
 
     const noSecret = bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false })
     expect(() => noSecret.parseWebhook(body, new Headers())).toThrow('webhookSecret')
+  })
+})
+
+describe('transfers on Bachs', () => {
+  const KEY = 'kitty_transfer_7d0f2a52-3c8e-4d8a-9a43-0b6f7c1e2d3a_out_1'
+  const noneYet = { body: { items: [], pagination: {} } }
+  const transfer = { from: 'acct_1', to: 'platform', amount: 450_000 }
+
+  function payments(answers: Parameters<typeof stubFetch>[0]) {
+    const stub = stubFetch(answers)
+    return { stub, payments: bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false, fetch: stub.fetch }) }
+  }
+
+  const send = (p: ReturnType<typeof bachsPayments>, from = transfer.from, to = transfer.to) =>
+    p.transfer({
+      key: KEY,
+      fromAccountId: from,
+      toAccountId: to,
+      amountKobo: transfer.amount,
+      description: '  Boat\n hire ',
+    })
+
+  it('sends an account’s money back to the platform as the account, to "self"', async () => {
+    const { stub, payments: p } = payments({
+      'GET /v1/transfers?connected_account_id=acct_1&limit=100': noneYet,
+      'POST /v1/transfers': { status: 201, body: { id: 'tr_1', status: 'paid' } },
+    })
+    expect(await send(p)).toEqual({ transferId: 'tr_1' })
+    const post = stub.calls.find((call) => call.method === 'POST')!
+    expect(post.headers['x-account-id']).toBe('acct_1')
+    expect(post.headers['idempotency-key']).toBe(KEY)
+    expect(post.body).toEqual({
+      destination: 'self',
+      amount: '4500.00',
+      currency: 'NGN',
+      description: 'Boat hire',
+      metadata: { kitty_key: KEY },
+    })
+    // The lookup is the platform's, across both directions.
+    expect(stub.calls[0]?.headers['x-account-id']).toBeUndefined()
+  })
+
+  it('sends the platform’s money to an account as the platform', async () => {
+    const { stub, payments: p } = payments({
+      'GET /v1/transfers?connected_account_id=acct_2&limit=100': noneYet,
+      'POST /v1/transfers': { status: 201, body: { id: 'tr_2', status: 'paid' } },
+    })
+    expect(await send(p, 'platform', 'acct_2')).toEqual({ transferId: 'tr_2' })
+    const post = stub.calls.find((call) => call.method === 'POST')!
+    expect(post.headers['x-account-id']).toBeUndefined()
+    expect(post.body).toMatchObject({ destination: 'acct_2', amount: '4500.00' })
+  })
+
+  it('finds a transfer an earlier call made, by kitty’s key in its metadata, and makes no other', async () => {
+    const { stub, payments: p } = payments({
+      'GET /v1/transfers?connected_account_id=acct_1&limit=100': {
+        body: {
+          items: [
+            { id: 'tr_other', metadata: { kitty_key: 'kitty_transfer_x_out_1' } },
+            { id: 'tr_mine', metadata: { kitty_key: KEY } },
+          ],
+        },
+      },
+    })
+    expect(await send(p)).toEqual({ transferId: 'tr_mine' })
+    expect(stub.calls.filter((call) => call.method === 'POST')).toEqual([])
+  })
+
+  it.each([
+    [400, 'INSUFFICIENT_BALANCE', 'insufficient_balance'],
+    [403, 'PAYOUTS_PAUSED', 'payouts_paused'],
+    [422, 'VALIDATION_ERROR', 'validation_error'],
+  ])('turns a %i (%s) into PaymentRefused', async (status, errorCode, code) => {
+    const { payments: p } = payments({
+      'GET /v1/transfers?connected_account_id=acct_1&limit=100': noneYet,
+      'POST /v1/transfers': { status, body: { detail: 'No', error_code: errorCode } },
+    })
+    const error = await send(p).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(PaymentRefused)
+    expect(error).toMatchObject({ code })
+  })
+
+  it.each([500, 409])(
+    'throws a %i as it is: the outcome is unknown, so kitty retries with the same key',
+    async (status) => {
+      const { payments: p } = payments({
+        'GET /v1/transfers?connected_account_id=acct_1&limit=100': noneYet,
+        'POST /v1/transfers': { status, body: { detail: 'Busy', error_code: 'IDEMPOTENCY_IN_PROGRESS' } },
+      })
+      const error = await send(p).catch((caught: unknown) => caught)
+      expect(error).toBeInstanceOf(BachsError)
+      expect(error).not.toBeInstanceOf(PaymentRefused)
+    },
+  )
+
+  it('won’t send between two accounts, or the platform and itself, without calling Bachs', async () => {
+    const { stub, payments: p } = payments({})
+    await expect(send(p, 'acct_1', 'acct_2')).rejects.toThrow('between the platform and an account')
+    await expect(send(p, 'platform', 'platform')).rejects.toThrow('between the platform and an account')
+    expect(stub.calls).toEqual([])
+  })
+
+  it('takes no transfer fee', () => {
+    expect(bachsPayments({ apiKey: SANDBOX_KEY, refuseSandbox: false }).transferFeeKobo).toBe(0)
+  })
+
+  describe('canReceiveTransfers', () => {
+    const active = { status: 'active' }
+    async function can(account: unknown) {
+      const { payments: p } = payments({ 'GET /v1/accounts/acct_2': { body: account } })
+      return p.canReceiveTransfers('acct_2')
+    }
+
+    it.each([
+      ['platform_transfers', { platform_transfers: active }],
+      ['transfers (the old name)', { transfers: active }],
+    ])('is true with %s active', async (_, capabilities) => {
+      expect(await can({ id: 'acct_2', is_active: true, capabilities })).toBe(true)
+    })
+
+    it.each([
+      ['pending', { platform_transfers: { status: 'pending' } }, true],
+      ['missing', { payouts: active }, true],
+      ['on, but the account is switched off', { platform_transfers: active }, false],
+    ])('is false with transfers %s', async (_, capabilities, isActive) => {
+      expect(await can({ id: 'acct_2', is_active: isActive, capabilities })).toBe(false)
+    })
   })
 })

@@ -8,7 +8,7 @@ The weak spot has always been the same: **the money sits with one person, and so
 
 kitty keeps the first part and removes the second.
 
-> **Status: early, sandbox only.** Pools, members, the ledger, contributions through Bachs, spend requests with votes, and payouts to the holder’s bank are built: money can go in, and leaves only when the group votes yes. Paying to someone else’s account, leaving and closing a pool are still to come. [`AGENTS.md`](AGENTS.md) is the full spec.
+> **Status: early, sandbox only.** Pools, members, the ledger, contributions through Bachs, spend requests with votes, payouts to the holder’s bank and payments into another account are built: money can go in, and leaves only when the group votes yes. Leaving and closing a pool are still to come. [`AGENTS.md`](AGENTS.md) is the full spec.
 
 ---
 
@@ -30,7 +30,7 @@ A bank account has exactly one legal owner. You can't change that, so kitty does
                         └─────────────────────┘
 ```
 
-- **Custody:** every contribution is a Bachs destination charge straight into one member's connected account, the *holder*. The app never pools the money in its own balance.
+- **Custody:** every contribution is a Bachs destination charge straight into one member's connected account, the *holder*. The app never pools the money in its own balance. (Paying a passed request into another account passes through it on the way, for as long as the second transfer takes: Bachs has no account-to-account transfer.)
 - **Control:** that account is set to manual payouts and has no Bachs dashboard, so the holder can't touch it. Money leaves only when kitty's server sees a spend request pass the group's vote.
 
 The result works like a multi-signature account without needing a bank that offers one.
@@ -95,6 +95,9 @@ await kitty.requestSpend({
   purpose: 'Beach house, Saturday', to: { kind: 'holder_bank' },
 })
 
+// Or straight into someone else's connected account (a plan organiser's, say):
+//   to: { kind: 'account', accountId: 'acct_tunde' }
+
 await kitty.vote({ request, member: 'user_chi', yes: true })
 await kitty.settle()                         // from a cron: settles contributions, closes votes, pays what passed
 ```
@@ -108,7 +111,7 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 3. ~~Contributions through Bachs checkouts and destination charges~~ Done
 4. ~~Spend requests, votes and settling~~ Done
 5. ~~Payouts from the holder's account~~ Done
-6. Paying another member's account (routed through the platform; Bachs doesn't allow account-to-account transfers)
+6. ~~Paying another account in the app (routed through the platform; Bachs doesn't allow account-to-account transfers)~~ Done
 7. Leaving, changing the holder and closing a pool (rules still to be decided)
 8. First user: squad pools in SquadOut
 

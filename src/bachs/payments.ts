@@ -15,13 +15,20 @@ export type BachsPaymentsOptions = BachsOptions & {
  */
 const PAYOUT_FEE_KOBO = 5_000
 
+/** Bachs's docs (December 2026) list no fee on transfers between the platform and its accounts. */
+const TRANSFER_FEE_KOBO = 0
+
+/** The metadata field that carries kitty's idempotency key on a transfer, so a lost one can be found. */
+const TRANSFER_KEY = 'kitty_key'
+
 /**
  * The capabilities a holder's account needs to take destination charges and
  * pay out, each with every name Bachs may give it. Bachs’s new Connect API
  * (from 17 December 2026) renames `transfers` to `platform_transfers`, and for
  * a while some endpoints still answer the old name, so both count.
  */
-const NEEDED = [['platform_transfers', 'transfers'], ['payouts']]
+const TRANSFERS = ['platform_transfers', 'transfers']
+const NEEDED = [TRANSFERS, ['payouts']]
 const NEEDED_NAMES = NEEDED.flat()
 
 /** The capability under whichever of its names the account has. */
@@ -42,6 +49,7 @@ type BachsAccount = {
   } | null
 }
 type BachsDestination = { id: string; type: string; currency: string; is_usable: boolean; created_at?: string }
+type BachsTransfer = { id: string; status?: string; metadata?: Record<string, unknown> | null }
 type BachsBalance = { currency: string; available_balance: string }
 type BachsPayout = {
   id: string
@@ -75,8 +83,8 @@ function narration(text: string): string {
  * flight, a bad key) leaves the outcome unknown, so it's thrown as it is and
  * kitty retries with the same key.
  */
-function refusedOrThrown(error: unknown): unknown {
-  if (error instanceof BachsError && (error.status === 400 || error.status === 422))
+function refusedOrThrown(error: unknown, alsoRefused: number[] = []): unknown {
+  if (error instanceof BachsError && [400, 422, ...alsoRefused].includes(error.status))
     return new PaymentRefused((error.code ?? 'refused').toLowerCase(), error.message)
   return error
 }
@@ -95,16 +103,14 @@ type BachsCheckout = {
  * `platform_fee`.
  *
  * A passed request is paid out from the holder's account to their own bank
- * account. Transfers to another account arrive with milestone 5; until then
- * `transfer` throws.
+ * account, or into another connected account in two transfers through the
+ * platform's balance (Bachs refuses account to account).
  */
 export function bachsPayments(options: BachsPaymentsOptions): Payments {
   const config = bachsConfig(options)
-  const notYet = (what: string) => () =>
-    Promise.reject(new Error(`kitty/bachs: ${what} isn’t built yet (AGENTS.md §10)`))
-
   return {
     payoutFeeKobo: PAYOUT_FEE_KOBO,
+    transferFeeKobo: TRANSFER_FEE_KOBO,
 
     /**
      * Ready when the account is active, both capabilities are on, Bachs isn't
@@ -238,6 +244,53 @@ export function bachsPayments(options: BachsPaymentsOptions): Payments {
       return payoutStatus(payout)
     },
 
-    transfer: notYet('transfer'),
+    /** Active, with transfers from the platform switched on (under either of the capability's names). */
+    async canReceiveTransfers(accountId) {
+      const account = await bachsRequest<BachsAccount>(config, `/v1/accounts/${encodeURIComponent(accountId)}`)
+      return account.is_active !== false && capability(account.capabilities ?? {}, TRANSFERS)?.status === 'active'
+    },
+
+    /**
+     * One transfer between the platform and a connected account. Transfers
+     * have no reference at Bachs and an idempotency key is only remembered for
+     * 24 hours, so kitty's key also goes in the metadata, and an earlier
+     * transfer with it is looked for first: one whose answer was lost is
+     * found, not made twice, however long after.
+     */
+    async transfer(input) {
+      const fromPlatform = input.fromAccountId === 'platform'
+      const toPlatform = input.toAccountId === 'platform'
+      if (fromPlatform === toPlatform)
+        throw new Error('kitty/bachs: a transfer goes between the platform and an account.')
+      const account = fromPlatform ? input.toAccountId : input.fromAccountId
+
+      // Newest first; a lost transfer is retried within minutes, well inside the first page.
+      const found = await bachsRequest<{ items?: BachsTransfer[] }>(
+        config,
+        `/v1/transfers?connected_account_id=${encodeURIComponent(account)}&limit=100`,
+      )
+      const existing = found.items?.find((transfer) => transfer.metadata?.[TRANSFER_KEY] === input.key)
+      if (existing) return { transferId: existing.id }
+
+      try {
+        const created = await bachsRequest<BachsTransfer>(config, '/v1/transfers', {
+          method: 'POST',
+          idempotencyKey: input.key,
+          // The debited side is whoever acts: the account itself, sending back to the platform with "self".
+          ...(fromPlatform ? {} : { accountId: account }),
+          body: {
+            destination: fromPlatform ? account : 'self',
+            amount: nairaString(input.amountKobo),
+            currency: 'NGN',
+            description: input.description.replace(/\s+/g, ' ').trim().slice(0, 500) || 'kitty transfer',
+            metadata: { [TRANSFER_KEY]: input.key },
+          },
+        })
+        return { transferId: created.id }
+      } catch (error) {
+        // A 403 (transfers off, payouts paused) did nothing either.
+        throw refusedOrThrown(error, [403])
+      }
+    },
   }
 }

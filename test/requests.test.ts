@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { createKitty, type Kitty, type Pool, type Rules } from '../src/engine.js'
-import type { SpendRequest } from '../src/requests.js'
+import type { Destination, SpendRequest } from '../src/requests.js'
 import { createMigratedDb, type TestDb } from './helpers/db.js'
 import { contribute } from './helpers/flows.js'
 import { fakePayments, type FakePayments } from './helpers/payments.js'
@@ -131,7 +131,12 @@ describe('requestSpend', () => {
     ['purpose_bad', { purpose: '' }],
     ['purpose_bad', { purpose: '   ' }],
     ['purpose_bad', { purpose: 'x'.repeat(121) }],
-    ['destination_bad', { to: { kind: 'account', accountId: 'acct_x' } as unknown as { kind: 'holder_bank' } }],
+    ['destination_bad', { to: { kind: 'account', accountId: '' } }],
+    ['destination_bad', { to: { kind: 'account', accountId: 'x'.repeat(201) } }],
+    ['destination_bad', { to: { kind: 'card' } as unknown as Destination }],
+    ['destination_bad', { to: null as unknown as Destination }],
+    // The holder's own account: the money is already there.
+    ['destination_bad', { to: { kind: 'account', accountId: 'acct_ada' } }],
     ['not_member', { by: 'stranger' }],
     ['not_found', { pool: '00000000-0000-0000-0000-000000000000' }],
     ['not_found', { pool: 'nope' }],

@@ -48,15 +48,34 @@ export interface Payments {
 
   getPayout(accountId: string, payoutId: string): Promise<{ status: PayoutStatus; failureReason?: string }>
 
+  /** True when the account can receive transfers from the platform: somewhere a passed request can pay into. */
+  canReceiveTransfers(accountId: string): Promise<boolean>
+
+  /**
+   * Moves money between the platform's balance and a connected account, one
+   * way or the other (never account to account: Bachs refuses that). Done
+   * once it answers. The same key is the same transfer however long after,
+   * so a transfer whose answer was lost is found, not made twice. Throws
+   * `PaymentRefused` only when the provider certainly did nothing; anything
+   * else throws as usual, and kitty retries later with the same key.
+   */
   transfer(input: {
     key: string
     fromAccountId: string | 'platform'
     toAccountId: string | 'platform'
     amountKobo: number
+    description: string
   }): Promise<{ transferId: string }>
 
   /** What the provider charges per payout, taken from the same account (₦50 on Bachs today). */
   payoutFeeKobo: number
+
+  /**
+   * What the provider charges to pay a request into another account (both
+   * transfers together), taken from the pool like the payout fee. 0 on
+   * Bachs: its docs list no transfer fee.
+   */
+  transferFeeKobo: number
 
   /**
    * Checks a webhook delivery really came from the provider (from the raw

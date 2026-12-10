@@ -157,4 +157,34 @@ describe.skipIf(!serverUrl)('races, on a real Postgres', () => {
       expect(await spent(pool)).toBe(10_000 + payments.payoutFeeKobo)
     }
   }, 120_000)
+  it('moves the money once, and writes the ledger once, when every place that pays an account runs at once', async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const pool = await fundedPool()
+      payments.setAvailable('acct_ada', 0)
+      const asked = await kitty.requestSpend({
+        pool: pool.id,
+        by: 'bayo',
+        amountKobo: 10_000,
+        purpose: 'Boat hire',
+        to: { kind: 'account', accountId: 'acct_tunde' },
+      })
+      if (!asked.ok) throw new Error(asked.code)
+      for (const member of ['chi', 'dayo', 'ebi']) await kitty.vote({ request: asked.request.id, member, yes: true })
+      // Passed, but not paid: the holder's account was empty.
+      expect(payments.transfersFor(asked.request.id)).toHaveLength(0)
+
+      payments.setAvailable('acct_ada', 1_000_000)
+      await Promise.all([
+        kitty.settle(),
+        kitty.settle(),
+        kitty.getPool({ pool: pool.id, viewer: 'ada' }),
+        kitty.getPool({ pool: pool.id, viewer: 'chi' }),
+      ])
+      await kitty.settle()
+      expect(await requestRows(pool)).toMatchObject([{ status: 'paid' }])
+      // One out of the holder's account, one into the destination.
+      expect(payments.transfersFor(asked.request.id)).toHaveLength(2)
+      expect(await spent(pool)).toBe(10_000)
+    }
+  }, 120_000)
 })

@@ -5,8 +5,12 @@ import type { Payments } from './payments.js'
 import { payRequest } from './payouts.js'
 import { refusable, type Result } from './results.js'
 
-/** Where a passed request's money goes. Paying to another account comes with milestone 5. */
-export type Destination = { kind: 'holder_bank' }
+/**
+ * Where a passed request's money goes: the holder's own bank, or another
+ * connected account in the app (never the holder's own). Paying an account
+ * goes through the app's Bachs balance on the way, as Bachs requires.
+ */
+export type Destination = { kind: 'holder_bank' } | { kind: 'account'; accountId: string }
 
 export type RequestStatus = 'voting' | 'passed' | 'failed' | 'paying' | 'paid' | 'payout_failed'
 
@@ -16,7 +20,7 @@ export type SpendRequest = {
   poolId: string
   requestedBy: string
   amountKobo: number
-  /** The provider's payout fee, set aside with the amount. */
+  /** The provider's payout (or transfer) fee, set aside with the amount. */
   feeKobo: number
   purpose: string
   destination: Destination
@@ -31,7 +35,7 @@ export type SpendRequest = {
   /** When silence starts to count. */
   closesAt: string
   settledAt: string | null
-  /** When the money left the holder's account. */
+  /** When the money reached its destination. */
   paidAt: string | null
   /** Why the last attempt at paying failed (the provider's words), while it's retried or once it gave up. */
   failureReason: string | null
@@ -47,6 +51,7 @@ export type RequestSpendCode =
   | 'amount_bad'
   | 'purpose_bad'
   | 'destination_bad'
+  | 'destination_not_ready'
   | 'request_open'
   | 'insufficient_balance'
 
@@ -118,6 +123,11 @@ export async function requestSpend(
   if (!UUID.test(input.pool)) return { ok: false, code: 'not_found' }
   if (!Number.isSafeInteger(input.amountKobo) || input.amountKobo <= 0 || input.amountKobo > MAX_AMOUNT_KOBO)
     return { ok: false, code: 'amount_bad' }
+  const to = destination(input.to)
+  if (!to) return { ok: false, code: 'destination_bad' }
+  // Checked before the vote, so a destination that can't be paid fails now, not once it passes.
+  if (to.kind === 'account' && !(await ctx.payments.canReceiveTransfers(to.accountId)))
+    return { ok: false, code: 'destination_not_ready' }
   const opened = await refusable(
     [
       'not_found',
@@ -134,8 +144,8 @@ export async function requestSpend(
         input.by,
         input.amountKobo,
         input.purpose,
-        input.to,
-        ctx.payments.payoutFeeKobo,
+        to,
+        to.kind === 'account' ? ctx.payments.transferFeeKobo : ctx.payments.payoutFeeKobo,
       ]),
   )
   if (!opened.ok) return opened
@@ -144,6 +154,16 @@ export async function requestSpend(
   ctx.log.info('kitty spend requested', { requestId: row.id, poolId: input.pool, amountKobo: input.amountKobo })
   if (row.status !== 'voting') ctx.log.info(`kitty spend request ${row.status}`, { requestId: row.id })
   return { ok: true, request: await payIfPassed(ctx, row, input.by) }
+}
+
+/** The destination in exactly the shape kitty stores, or null when it isn't one. */
+function destination(to: unknown): Destination | null {
+  if (typeof to !== 'object' || to === null) return null
+  const { kind, accountId } = to as { kind?: unknown; accountId?: unknown }
+  if (kind === 'holder_bank') return { kind }
+  if (kind === 'account' && typeof accountId === 'string' && accountId.length >= 1 && accountId.length <= 200)
+    return { kind, accountId }
+  return null
 }
 
 export async function vote(

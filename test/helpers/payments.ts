@@ -3,6 +3,21 @@ import { PaymentRefused, type PaymentEvent, type Payments, type PayoutStatus } f
 
 type CreateInput = Parameters<Payments['createCheckout']>[0]
 type PayoutInput = Parameters<Payments['payout']>[0]
+type TransferInput = Parameters<Payments['transfer']>[0]
+
+export type FakeTransfer = {
+  id: string
+  key: string
+  fromAccountId: string
+  toAccountId: string
+  amountKobo: number
+}
+
+/**
+ * How a transfer call goes: `ok` (as usual), refused, no answer and nothing
+ * done, or done with the answer lost.
+ */
+export type TransferTrouble = 'ok' | { refuse: string } | 'fail' | 'afterSending'
 
 export type FakePayout = {
   id: string
@@ -66,6 +81,18 @@ export type FakePayments = Payments & {
   finishPayout(payoutId: string, status: 'paid' | 'failed', failureReason?: string): void
   /** The payouts made for a request, oldest first. */
   payoutsFor(requestId: string): FakePayout[]
+  /** Every transfer call, in order, retries included. */
+  transferCalls: TransferInput[]
+  /** Transfers the provider actually made, one per key, in order. */
+  transfers: Map<string, FakeTransfer>
+  /** Accounts that can't receive transfers: `canReceiveTransfers` says no and transfers into them are refused. */
+  setCanReceive(accountId: string, can: boolean): void
+  /** Says how the next transfer calls go, one entry per call, in order; after them, as usual. */
+  failNextTransfers(...how: TransferTrouble[]): void
+  /** The transfers made for a request, oldest first. */
+  transfersFor(requestId: string): FakeTransfer[]
+  /** What each side holds after the transfers made: platform and accounts, net. */
+  movedKobo(accountId: string | 'platform'): number
 }
 
 /** An in-memory payment provider that behaves like Bachs where kitty cares: idempotent keys, statuses, webhooks. */
@@ -77,8 +104,9 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
   let failPayout: { refuse: string } | 'fail' | 'afterPaying' | null = null
   const available = new Map<string, number>()
   const payoutsById = new Map<string, FakePayout>()
+  const cannotReceive = new Set<string>()
+  const transferTrouble: TransferTrouble[] = []
   let next = 0
-  const notYet = (name: string) => () => Promise.reject(new Error(`fakePayments.${name} isn’t built yet`))
   const answer = (payout: FakePayout) => ({
     status: payout.status,
     ...(payout.failureReason ? { failureReason: payout.failureReason } : {}),
@@ -246,7 +274,61 @@ export function fakePayments(options: { notReady?: string[] } = {}): FakePayment
       return [...fake.payouts.values()].filter((payout) => payout.key.startsWith(`kitty_payout_${requestId}_`))
     },
 
-    transfer: notYet('transfer'),
+    transferFeeKobo: 0,
+    transferCalls: [],
+    transfers: new Map(),
+
+    async canReceiveTransfers(accountId) {
+      fake.readyChecks.push(accountId)
+      return !cannotReceive.has(accountId)
+    },
+
+    async transfer(input) {
+      fake.transferCalls.push(input)
+      const failing = transferTrouble.shift()
+      if (failing && typeof failing === 'object') throw new PaymentRefused(failing.refuse)
+      if (failing === 'fail') throw new Error('fake provider: transfer request failed')
+      if ((input.fromAccountId === 'platform') === (input.toAccountId === 'platform'))
+        throw new PaymentRefused('bad_request', 'A transfer goes between the platform and an account.')
+      // Same key, same transfer: a retry never moves the money twice.
+      let transfer = fake.transfers.get(input.key)
+      if (!transfer) {
+        if (input.toAccountId !== 'platform' && cannotReceive.has(input.toAccountId))
+          throw new PaymentRefused('forbidden', 'The account can’t receive transfers.')
+        transfer = {
+          id: `tr_${++next}_${randomUUID().slice(0, 8)}`,
+          key: input.key,
+          fromAccountId: input.fromAccountId,
+          toAccountId: input.toAccountId,
+          amountKobo: input.amountKobo,
+        }
+        fake.transfers.set(input.key, transfer)
+      }
+      if (failing === 'afterSending') throw new Error('fake provider: timed out after making the transfer')
+      return { transferId: transfer.id }
+    },
+
+    setCanReceive(accountId, can) {
+      if (can) cannotReceive.delete(accountId)
+      else cannotReceive.add(accountId)
+    },
+
+    failNextTransfers(...how) {
+      transferTrouble.push(...how)
+    },
+
+    transfersFor(requestId) {
+      return [...fake.transfers.values()].filter((transfer) => transfer.key.startsWith(`kitty_transfer_${requestId}_`))
+    },
+
+    movedKobo(accountId) {
+      let kobo = 0
+      for (const transfer of fake.transfers.values()) {
+        if (transfer.toAccountId === accountId) kobo += transfer.amountKobo
+        if (transfer.fromAccountId === accountId) kobo -= transfer.amountKobo
+      }
+      return kobo
+    },
   }
   return fake
 }
