@@ -67,9 +67,17 @@ describe('createPool', () => {
 
   it('keeps the rules and fee it was given', async () => {
     kitty = createKitty({ db: test.db, payments, feeBps: 150 })
-    const pool = await newPool({ rules: { quorum: 0.6, silenceCountsAs: 'no', minContributionKobo: 50_000 } })
+    const pool = await newPool({
+      rules: { quorum: 0.6, silenceCountsAs: 'no', minContributionKobo: 50_000, onLeave: 'vote' },
+    })
     expect(pool.feeBps).toBe(150)
-    expect(pool.rules).toEqual({ quorum: 0.6, silenceHours: 24, silenceCountsAs: 'no', minContributionKobo: 50_000 })
+    expect(pool.rules).toEqual({
+      quorum: 0.6,
+      silenceHours: 24,
+      silenceCountsAs: 'no',
+      minContributionKobo: 50_000,
+      onLeave: 'vote',
+    })
   })
 
   it('refuses a holder whose account isn’t ready, before touching the database', async () => {
@@ -101,6 +109,7 @@ describe('createPool', () => {
     ['rules_bad', { rules: { silenceHours: 169 } }],
     ['rules_bad', { rules: { minContributionKobo: 99 } }],
     ['rules_bad', { rules: { silenceCountsAs: 'maybe' as 'yes' } }],
+    ['rules_bad', { rules: { onLeave: 'run' as 'keep' } }],
   ]
   it.each(refusals)('refuses with %s', async (code, overrides) => {
     expect(await kitty.createPool(poolInput(overrides))).toEqual({ ok: false, code })

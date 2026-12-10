@@ -104,6 +104,7 @@ describe('the migrated schema', () => {
     expect(tables.map((table) => table.name).sort()).toEqual([
       'contributions',
       'entries',
+      'leave_parts',
       'members',
       'migrations',
       'pools',
@@ -116,7 +117,7 @@ describe('the migrated schema', () => {
 
   it('never lets a ledger entry be changed or removed', async () => {
     const [pool] = await test.db.query<{ id: string }>(
-      "select kitty.create_pool('ledger-test', 'ada', 'acct_1', array['ada', 'bayo'], 0.8, 24, 'yes', 10000, 0) as id",
+      "select kitty.create_pool('ledger-test', 'ada', 'acct_1', array['ada', 'bayo'], 0.8, 24, 'yes', 10000, 0, 'refund') as id",
     )
     await test.db.query(
       "insert into kitty.entries (pool_id, member_ref, kind, amount_kobo) values ($1, 'ada', 'reversal', 500)",
@@ -136,7 +137,7 @@ describe('the migrated schema', () => {
 
   it('refuses a ledger entry for someone who isn’t in the pool', async () => {
     const [pool] = await test.db.query<{ id: string }>(
-      "select kitty.create_pool('stranger-test', 'ada', 'acct_1', array['ada', 'bayo'], 0.8, 24, 'yes', 10000, 0) as id",
+      "select kitty.create_pool('stranger-test', 'ada', 'acct_1', array['ada', 'bayo'], 0.8, 24, 'yes', 10000, 0, 'refund') as id",
     )
     await expect(
       test.db.query(
