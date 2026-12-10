@@ -109,7 +109,7 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 4. Spend requests, votes and settling
 5. Payouts from the holder's account
 6. Leaving, changing the holder and closing a pool (rules still to be decided)
-7. First user: squad pools in [SquadOut](https://github.com/Emmanuelmelvin/squadout)
+7. First user: squad pools in SquadOut
 
 ## Before real money
 
