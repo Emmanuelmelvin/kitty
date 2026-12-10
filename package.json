@@ -1,0 +1,45 @@
+{
+  "name": "kitty",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared money pots for groups, on Bachs. One person holds the money; everyone controls it.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Emmanuelmelvin/kitty.git"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./bachs": {
+      "types": "./dist/bachs/index.d.ts",
+      "import": "./dist/bachs/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "sql"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@types/node": "22.20.8",
+    "prettier": "3.10.2",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

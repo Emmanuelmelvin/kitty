@@ -8,7 +8,7 @@ The weak spot has always been the same: **the money sits with one person, and so
 
 kitty keeps the first part and removes the second.
 
-> **Status: design stage.** Nothing is built yet. [`AGENTS.md`](AGENTS.md) is the full spec, and the API below is the plan, not working code.
+> **Status: scaffolded.** The project setup is in place, but nothing that holds or moves money is built yet. [`AGENTS.md`](AGENTS.md) is the full spec, and the API below is the plan, not working code.
 
 ---
 
@@ -103,7 +103,7 @@ Every business refusal comes back as a plain code (`{ ok: false, code: 'not_memb
 
 ## Roadmap
 
-1. Scaffold: package, strict TypeScript, Vitest against in-process Postgres (PGlite)
+1. ~~Scaffold: package, strict TypeScript, Vitest against in-process Postgres (PGlite)~~ Done
 2. Pools, members and the ledger
 3. Contributions through Bachs checkouts and destination charges
 4. Spend requests, votes and settling

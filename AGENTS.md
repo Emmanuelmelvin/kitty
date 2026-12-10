@@ -31,7 +31,7 @@ The first user is **SquadOut** (a group planner for friend groups in Nigeria; it
 
 ## 3. Stack and layout
 
-- **TypeScript**, strict (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`), ESM only, Node 20+. Compile with `tsc` to `dist/`. No framework.
+- **TypeScript**, strict (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`), ESM only, Node 22.12+ (Vitest needs it, and Node 20 is past end of life; CI runs 22 and 24). Compile with `tsc` to `dist/`. No framework.
 - **Postgres 15+** for all state and every money rule. Supabase works; so does any Postgres.
 - **Runtime dependencies: none** if possible. `node:crypto` for webhook signatures and `fetch` for Bachs. Adding a dependency needs the user's OK.
 - **Dev:** Vitest, `@electric-sql/pglite` (real Postgres in-process, so tests need no Docker), Prettier (no semicolons, single quotes, 120 columns, same as SquadOut).
@@ -56,6 +56,7 @@ test/                    *.test.ts; test/helpers has the PGlite harness and a fa
 
 ### Money
 - **All amounts are integer kobo** (`bigint` in SQL, `number` in TypeScript; safe far beyond any real pool), named with a `Kobo` suffix in TypeScript (`amountKobo`) and `_kobo` in SQL. No floats anywhere in money code.
+- **Drivers disagree on `bigint`:** PGlite returns a number, `pg` a string, postgres.js a string or a `BigInt`. Read every amount from the database through one helper in `src/money.ts` (`toKobo(value: unknown)`) that accepts all three and throws on anything that isn't a safe integer. Never `Number()` a database value inline.
 - Convert to Bachs's format **only inside the Bachs adapter**: Bachs takes money as a decimal string in naira (`"4500.00"`), never kobo. One helper does it: `nairaString(kobo)`.
 - Splitting an amount across members uses **largest remainder** in kobo, so the parts always add up to the whole exactly. Ties go to the earliest-joined member. One function in `src/money.ts`, mirrored in SQL; test both against each other.
 - Currency is **NGN only** for now. Store it on every money row anyway (`currency text not null default 'NGN'`, checked).
@@ -222,7 +223,11 @@ These come from SquadOut's working integration (`src/lib/bachs.server.ts`, `plan
 
 ## 9. Tests
 
-Run against PGlite with the real migrations and a fake `Payments` whose clock and answers the test controls. Every rule in §7 gets a test. These must exist before a milestone counts as done:
+Run against PGlite with the real migrations and a fake `Payments` whose clock and answers the test controls. Every rule in §7 gets a test. `test/helpers/db.ts` gives each test a fresh in-process Postgres (`createTestDb()`).
+
+**PGlite is a single connection**, so it runs calls one after another and can't prove the row locks. The race tests below (the first three) need a real Postgres with several connections: they run when `KITTY_TEST_DATABASE_URL` is set and are skipped otherwise, and CI sets it with a Postgres service container. Add that, and `pg` as a dev dependency, with the first race test (milestone 3).
+
+These must exist before a milestone counts as done:
 
 - Two votes at once that would each pass the request: it passes once, and pays once.
 - Two `requestSpend` calls at once: one wins, the other gets `request_open`.
@@ -239,7 +244,7 @@ The Bachs adapter gets its own tests with a stubbed `fetch`: amounts become nair
 
 Each milestone ends with typecheck, tests and format passing, and one commit.
 
-0. **Scaffold:** `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
+0. **Scaffold** (done): `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
 1. **Pools, members and the ledger:** `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
 2. **Contributions:** `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
 3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
