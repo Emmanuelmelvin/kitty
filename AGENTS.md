@@ -41,10 +41,11 @@ The first user is **SquadOut** (a group planner for friend groups in Nigeria; it
 sql/                     migrations, numbered: 0001_pools.sql, 0002_contributions.sql …
 src/index.ts             public exports for `kitty`
 src/engine.ts            createKitty(): the public functions, one file per area below if it grows
-src/db.ts                the Db interface and migrate()
+src/db.ts                the Db interface, listMigrations() and migrate()
+src/logger.ts            the Logger type and the silent default
 src/payments.ts          the Payments interface (what an adapter must do)
 src/money.ts             kobo helpers, splitting, formatting for adapters
-src/results.ts           Result type and refusal codes
+src/results.ts           the Result type and refusable(), which maps SQL refusals
 src/bachs/index.ts       public exports for `kitty/bachs`
 src/bachs/client.ts      bachsRequest, BachsError, config from a key
 src/bachs/payments.ts    bachsPayments(): Payments on Bachs
@@ -78,7 +79,7 @@ test/                    *.test.ts; test/helpers has the PGlite harness and a fa
 - **Never reuse an idempotency key after Bachs refused the request.** Check the balance first (`availableKobo`) so a request that would fail for lack of funds is never sent; wait for the next run instead.
 
 ### Results and errors
-- Business refusals **return** `{ ok: false, code }` with a `snake_case` code from a closed union per function (`not_member`, `request_open`, `quorum_bad`, `insufficient_balance` …). SQL functions raise them as exceptions with the code as the message; `src/db.ts` maps them. Success returns `{ ok: true, … }`.
+- Business refusals **return** `{ ok: false, code }` with a `snake_case` code from a closed union per function (`not_member`, `request_open`, `quorum_bad`, `insufficient_balance` …). SQL functions raise them with `perform kitty.refuse('<code>')`, which raises SQLSTATE `KT001` with the code as the message; `refusable(codes, run)` in `src/results.ts` turns the listed codes into results and rethrows anything else (a code the function doesn't list means the SQL and the TypeScript disagree). Malformed ids (not a uuid) are refused as `not_found` in TypeScript before reaching SQL. Success returns `{ ok: true, … }`.
 - Bugs, outages and Bachs 5xx **throw**.
 - kitty returns codes, not sentences: the app writes the words people see.
 
@@ -90,6 +91,8 @@ test/                    *.test.ts; test/helpers has the PGlite harness and a fa
 
 ```ts
 type Db = { query<T = unknown>(sql: string, params?: unknown[]): Promise<T[]> }  // pg, postgres.js, PGlite all fit
+// Called without params it must accept several statements and run them as one implicit transaction
+// (the simple query protocol): pg's query(text), PGlite's exec, postgres.js's unsafe(text).
 
 createKitty(config: {
   db: Db
@@ -99,7 +102,7 @@ createKitty(config: {
   now?: () => Date         // tests only
 }): Kitty
 
-migrate(db: Db): Promise<void>   // applies sql/ in order, recorded in kitty.migrations; also usable by hand
+migrate(db: Db): Promise<{ applied: string[] }>   // applies sql/ in order; each file records itself, so running by hand works too
 
 interface Kitty {
   createPool(input: { ref: string; holder: { memberRef: string; accountId: string };
@@ -153,10 +156,12 @@ interface Payments {
 
 Every table: `uuid` primary key (`gen_random_uuid()`), `created_at timestamptz not null default now()`, RLS on with no policies, grants revoked.
 
+**Every migration file** runs as one simple query (all or nothing), ends with `select kitty.lock_down();` (RLS on every table, and every grant taken from PUBLIC, `anon`, `authenticated` and `service_role`; new functions are executable by PUBLIC by default, so this must run again each time), then `insert into kitty.migrations (name) values ('<file name without .sql>');`. `migrate` refuses a file that doesn't record itself.
+
 | Table | Columns that matter |
 |---|---|
 | `pools` | `ref text unique not null`, `holder_ref text not null`, `holder_account_id text not null`, `quorum numeric not null`, `silence_hours int not null`, `silence_counts_as text not null`, `min_contribution_kobo bigint not null`, `fee_bps int not null`, `currency text not null`, `status text not null` (`open`; more is **Open**) |
-| `members` | `pool_id`, `member_ref text not null`, `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)` |
+| `members` | `pool_id`, `member_ref text not null`, `seq` (identity: join order, which breaks ties in a split), `joined_at`, `left_at` (null while in); unique `(pool_id, member_ref)`. A deferred foreign key from `pools (id, holder_ref)` keeps the holder a member. |
 | `contributions` | `pool_id`, `member_ref`, `amount_kobo bigint > 0`, `platform_fee_kobo bigint >= 0`, `net_kobo bigint` (amount − fee, checked), `status` (`pending`, `confirmed`, `expired`), `checkout_id`, `checkout_url`, `payment_id`, `expires_at`, `confirmed_at`; at most one `pending` per member per pool (partial unique index) |
 | `requests` | `pool_id`, `requested_by`, `amount_kobo bigint > 0`, `purpose text` (1–120 characters), `destination jsonb`, `status` (`voting`, `passed`, `failed`, `paying`, `paid`, `payout_failed`), `voters int`, `need int`, `yes int`, `no int` (frozen when settled), `closes_at`, `settled_at`, `payout_id`, `transfer_id`, `attempts int`, `failure_reason`; at most one `voting` or `passed` or `paying` request per pool (partial unique index) |
 | `request_voters` | `request_id`, `member_ref`: the voters, frozen when the request opens |
@@ -169,9 +174,10 @@ Indexes on every foreign key and on the columns `settle()` scans (`status`, `clo
 ## 7. The money rules
 
 ### Creating a pool
-- 2–50 members, no duplicates, the holder among them. `ref` unique (`ref_taken`).
+- 2–50 members (`members_bad`), each ref 1–200 characters (`member_ref_bad`), no duplicates (`members_duplicate`), the holder among them (`holder_not_member`). `ref` 1–200 characters (`ref_bad`) and unique (`ref_taken`). The holder’s account id 1–200 characters (`holder_account_bad`). Rules in range (`rules_bad`).
 - `payments.accountReady(holder.accountId)` must be true (`holder_not_ready`). Making that account (Bachs Connect onboarding, the bank account form, manual payouts) is **the app's job**, as SquadOut does in `host-payouts.server.ts`. The app must set the holder's account to manual payouts before creating the pool; say so in the doc comment.
-- Any member can add a member (`addMember`); the new member's stake starts at 0 and they vote on requests opened after they join.
+- Any member can add a member (`addMember`); the new member's stake starts at 0 and they vote on requests opened after they join. Refusals: `not_found`, `not_member`, `member_ref_bad`, `already_member`, `pool_full` (50).
+- `getPool` refuses `not_found` and `not_member`. For now it returns the pool, its rules, the balance and the active members with their stakes, in join order; it starts settling first, and showing requests and contributions, as those milestones land.
 
 ### Contributing
 - Any active member, at least `min_contribution_kobo`, at most ₦10,000,000 per contribution (`amount_bad`).
@@ -245,7 +251,7 @@ The Bachs adapter gets its own tests with a stubbed `fetch`: amounts become nair
 Each milestone ends with typecheck, tests and format passing, and one commit.
 
 0. **Scaffold** (done): `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
-1. **Pools, members and the ledger:** `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
+1. **Pools, members and the ledger** (done): `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
 2. **Contributions:** `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
 3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
 4. **Payouts:** paying passed requests to `holder_bank`, the ledger split, payout webhooks.

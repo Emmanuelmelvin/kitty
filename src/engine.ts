@@ -1,0 +1,222 @@
+import type { Db } from './db.js'
+import { silentLogger, type Logger } from './logger.js'
+import { toKobo } from './money.js'
+import type { Payments } from './payments.js'
+import { refusable, type Result } from './results.js'
+
+/** How a pool decides. Fixed when the pool is created. */
+export type Rules = {
+  /** The share of voters who must say yes, 0.5 to 1. */
+  quorum: number
+  /** How long a request stays open, 1 to 168 hours. */
+  silenceHours: number
+  /** How a voter who stays silent until the request closes is counted. */
+  silenceCountsAs: 'yes' | 'no'
+  /** The smallest contribution, ₦1 to ₦10,000,000, in kobo. */
+  minContributionKobo: number
+}
+
+export const DEFAULT_RULES: Readonly<Rules> = Object.freeze({
+  quorum: 0.8,
+  silenceHours: 24,
+  silenceCountsAs: 'yes',
+  minContributionKobo: 10_000,
+})
+
+export type Pool = {
+  id: string
+  /** The app's own id for what this pool belongs to, like `squad:<uuid>`. */
+  ref: string
+  holderRef: string
+  currency: 'NGN'
+  status: 'open'
+  /** The app's cut of each contribution, in basis points. */
+  feeBps: number
+  createdAt: string
+  rules: Rules
+}
+
+export type PoolMember = {
+  memberRef: string
+  joinedAt: string
+  /** Their part of the balance: the sum of their ledger entries. */
+  stakeKobo: number
+  isHolder: boolean
+}
+
+/** What one member may see of a pool. */
+export type PoolView = {
+  pool: Pool
+  balanceKobo: number
+  /** Active members, in join order. */
+  members: PoolMember[]
+  viewer: PoolMember
+}
+
+export type CreatePoolCode =
+  | 'ref_bad'
+  | 'ref_taken'
+  | 'members_bad'
+  | 'member_ref_bad'
+  | 'members_duplicate'
+  | 'holder_not_member'
+  | 'holder_account_bad'
+  | 'holder_not_ready'
+  | 'rules_bad'
+
+export type AddMemberCode = 'not_found' | 'not_member' | 'member_ref_bad' | 'already_member' | 'pool_full'
+
+export type GetPoolCode = 'not_found' | 'not_member'
+
+export type KittyConfig = {
+  db: Db
+  payments: Payments
+  /** The app's cut of each contribution, 0 to 1,000 basis points (10%). Default 0. */
+  feeBps?: number
+  logger?: Logger
+}
+
+export interface Kitty {
+  /**
+   * Creates a pool. The holder must be one of `members` (2 to 50 of them), and
+   * their Bachs connected account must be ready and already set to manual
+   * payouts: making that account is the app's job.
+   */
+  createPool(input: {
+    ref: string
+    holder: { memberRef: string; accountId: string }
+    members: string[]
+    rules?: Partial<Rules>
+  }): Promise<Result<{ pool: Pool }, CreatePoolCode>>
+
+  /** Adds someone to a pool. Any active member can; the newcomer's stake starts at 0. */
+  addMember(input: { pool: string; by: string; memberRef: string }): Promise<Result<object, AddMemberCode>>
+
+  /** The pool as `viewer` may see it. Only its members can. */
+  getPool(input: { pool: string; viewer: string }): Promise<Result<PoolView, GetPoolCode>>
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * kitty's engine. Server only: the app signs people in, and every function
+ * trusts the `member_ref` it's given as the person acting.
+ */
+export function createKitty(config: KittyConfig): Kitty {
+  const { db, payments } = config
+  const log = config.logger ?? silentLogger
+  const feeBps = config.feeBps ?? 0
+  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > 1000)
+    throw new RangeError(`feeBps must be a whole number from 0 to 1000, got ${feeBps}`)
+
+  async function readView(pool: string, viewer: string) {
+    const rows = await db.query<{ view: RawPoolView }>('select kitty.pool_view($1, $2) as view', [pool, viewer])
+    const raw = rows[0]?.view
+    if (!raw) throw new Error('kitty.pool_view returned nothing')
+    return parseView(raw, viewer)
+  }
+
+  return {
+    async createPool(input) {
+      const rules = { ...DEFAULT_RULES, ...input.rules }
+
+      // Ask the provider first: a pool whose holder can't be paid into is no use.
+      if (!(await payments.accountReady(input.holder.accountId))) return { ok: false, code: 'holder_not_ready' }
+
+      const created = await refusable(
+        [
+          'ref_bad',
+          'ref_taken',
+          'members_bad',
+          'member_ref_bad',
+          'members_duplicate',
+          'holder_not_member',
+          'holder_account_bad',
+          'rules_bad',
+        ] as const,
+        () =>
+          db.query<{ id: string }>('select kitty.create_pool($1, $2, $3, $4, $5, $6, $7, $8, $9) as id', [
+            input.ref,
+            input.holder.memberRef,
+            input.holder.accountId,
+            input.members,
+            rules.quorum,
+            rules.silenceHours,
+            rules.silenceCountsAs,
+            rules.minContributionKobo,
+            feeBps,
+          ]),
+      )
+      if (!created.ok) return created
+      const id = created.value[0]?.id
+      if (!id) throw new Error('kitty.create_pool returned no id')
+
+      log.info('kitty pool created', { poolId: id, members: input.members.length })
+      const { pool } = await readView(id, input.holder.memberRef)
+      return { ok: true, pool }
+    },
+
+    async addMember(input) {
+      if (!UUID.test(input.pool)) return { ok: false, code: 'not_found' }
+      const added = await refusable(
+        ['not_found', 'not_member', 'member_ref_bad', 'already_member', 'pool_full'] as const,
+        () => db.query('select kitty.add_member($1, $2, $3)', [input.pool, input.by, input.memberRef]),
+      )
+      if (!added.ok) return added
+      log.info('kitty member added', { poolId: input.pool })
+      return { ok: true }
+    },
+
+    async getPool(input) {
+      if (!UUID.test(input.pool)) return { ok: false, code: 'not_found' }
+      const read = await refusable(['not_found', 'not_member'] as const, () => readView(input.pool, input.viewer))
+      if (!read.ok) return read
+      return { ok: true, ...read.value }
+    },
+  }
+}
+
+/** kitty.pool_view's jsonb, before it's checked. */
+type RawPoolView = {
+  id: string
+  ref: string
+  holder_ref: string
+  currency: 'NGN'
+  status: 'open'
+  fee_bps: number
+  created_at: string
+  rules: { quorum: unknown; silence_hours: number; silence_counts_as: 'yes' | 'no'; min_contribution_kobo: unknown }
+  balance_kobo: unknown
+  members: { member_ref: string; joined_at: string; stake_kobo: unknown }[]
+}
+
+function parseView(raw: RawPoolView, viewerRef: string): PoolView {
+  const members = raw.members.map((member): PoolMember => ({
+    memberRef: member.member_ref,
+    joinedAt: member.joined_at,
+    stakeKobo: toKobo(member.stake_kobo),
+    isHolder: member.member_ref === raw.holder_ref,
+  }))
+  const viewer = members.find((member) => member.memberRef === viewerRef)
+  if (!viewer) throw new Error('kitty.pool_view let in someone who isn’t a member')
+  return {
+    pool: {
+      id: raw.id,
+      ref: raw.ref,
+      holderRef: raw.holder_ref,
+      currency: raw.currency,
+      status: raw.status,
+      feeBps: raw.fee_bps,
+      createdAt: raw.created_at,
+      rules: {
+        quorum: Number(raw.rules.quorum),
+        silenceHours: raw.rules.silence_hours,
+        silenceCountsAs: raw.rules.silence_counts_as,
+        minContributionKobo: toKobo(raw.rules.min_contribution_kobo),
+      },
+    },
+    balanceKobo: toKobo(raw.balance_kobo),
+    members,
+    viewer,
+  }
+}
