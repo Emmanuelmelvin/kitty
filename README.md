@@ -120,4 +120,10 @@ Neither question blocks building in the sandbox. Both block going live.
 
 ---
 
-Built for SquadOut, and meant to be reused anywhere a group needs to hold money together. No licence has been chosen yet.
+## Contributing
+
+Ideas, issues and pull requests are welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first: kitty moves real money, so it has a few firm rules.
+
+## Licence
+
+[MIT](LICENSE). Built for SquadOut, and meant to be reused anywhere a group needs to hold money together.

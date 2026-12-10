@@ -239,7 +239,7 @@ The Bachs adapter gets its own tests with a stubbed `fetch`: amounts become nair
 
 Each milestone ends with typecheck, tests and format passing, and one commit.
 
-0. **Scaffold:** `package.json` (name `kitty`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
+0. **Scaffold:** `package.json` (name `kitty`, `license: MIT`, `type: module`, exports for `.` and `./bachs`), `tsconfig.json`, Prettier, Vitest, the PGlite harness, a GitHub Actions workflow running typecheck, test and format check.
 1. **Pools, members and the ledger:** `0001_pools.sql`, `migrate`, `createPool`, `addMember`, `getPool` (without settling yet), money helpers.
 2. **Contributions:** `0002_contributions.sql`, `startContribution`, `settleContribution`, the fake adapter, then `kitty/bachs` (client, `createCheckout`, `getCheckout`, `accountReady`, webhook verification, `handleWebhook`).
 3. **Requests and votes:** `0003_requests.sql`, `requestSpend`, `vote`, settling, `settle()`.
@@ -256,4 +256,5 @@ Don't publish to npm. Until the user says otherwise, SquadOut installs kitty fro
 - Format before committing. Commit messages are short imperative sentences (“Add spend requests and votes”).
 - Never commit `.env` or keys. Keep a `.env.example` with `BACHS_TEST_API_KEY` and `BACHS_TEST_WEBHOOK_SECRET` (empty) once the Bachs adapter exists; tests never call the real Bachs.
 - Docs and code comments: plain English, smart punctuation in prose (’ “ ” …), say why rather than what.
-- Keep the README's roadmap and API sketch in step with what's built, and update this file in the same change as any rule it records.
+- Keep the README's roadmap and API sketch in step with what's built, and update this file in the same change as any rule it records. `CONTRIBUTING.md` repeats the setup commands and the pull request rules: keep it in step too.
+- kitty is MIT licensed (`LICENSE`). Don't copy in code under another licence without asking.
